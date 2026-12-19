@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "PairForge",
+    "description": "有边界的 AI 软件工程助手：计划由用户批准，执行有预算与观测，只允许改计划声明的文件，进度实时可见，验收由用户拍板。",
+    "detail": "docs/DETAIL.md"
+  }
+}

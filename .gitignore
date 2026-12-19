@@ -1,0 +1,14 @@
+# PairForge 运行态与临时产物：不进版本库
+.pairforge/
+.pairforge.json
+.tmp-tests/
+.acl-reports/
+evidence/
+node_modules/
+*.log
+.DS_Store
+Thumbs.db
+*.tmp
+*.bak
+coverage/
+dist/

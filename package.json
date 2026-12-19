@@ -1,0 +1,47 @@
+{
+  "name": "dsh-pairforge",
+  "version": "0.2.0",
+  "type": "module",
+  "description": "PairForge：有边界的 AI 软件工程助手。进度与任务地图合并成一张关系图（计划时声明文件与关系）；AI 可回退（reopen）与改内容（rework）；计划由用户批准，验收由用户拍板。",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./icon": "./icon.svg",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "bin": { "pf": "./bin/pf.mjs" },
+  "files": [
+    "bin/pf.mjs",
+    "src/pf",
+    "test/pf-test.mjs",
+    "test/live-matrix.mjs",
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node test/pf-test.mjs",
+    "matrix": "node test/live-matrix.mjs",
+    "test:all": "node test/pf-test.mjs && node test/live-matrix.mjs",
+    "demo": "node bin/pf.mjs demo"
+  },
+  "engines": { "node": ">=18", "dsh": "^0.3.0-rc.1" },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": []
+    }
+  },
+  "license": "MIT"
+}

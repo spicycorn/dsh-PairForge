@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "PairForge",
+    "description": "Bounded AI software-engineering partner: the human approves the plan, execution keeps Observe/Reflect records, every review gate asks a direct question, checks must pass before human sign-off, and high-risk changes need confirmation.",
+    "detail": "docs/DETAIL.md"
+  }
+}
