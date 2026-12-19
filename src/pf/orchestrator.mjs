@@ -45,8 +45,8 @@ const DECISION_OPTIONS = {
     { key: 'stop', label: '停止计划' },
   ],
   checks: [
-    { key: 'retry', label: '修好后重跑检查（pf check）' },
-    { key: 'accept-as-is', label: '接受现状（明确覆盖未通过的检查，仍需 pf accept）' },
+    { key: 'retry', label: '修好后重跑检查' },
+    { key: 'accept-as-is', label: '接受现状（覆盖失败的检查）' },
     { key: 'stop', label: '停止计划' },
   ],
   gate: [

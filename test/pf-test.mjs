@@ -3337,6 +3337,8 @@ function assertToolDefinition(def) {
     ok(/立即调用 run 发起 DSH 原生审批卡/.test(src), 'F21：规则「计划后立即 run 申请批准」进 usage prompt');
     ok(/必须立即调用 accept 发起 DSH 原生验收审批卡/.test(src), 'F21：规则「完成后立即 accept 申请验收」进 usage prompt');
     ok(/不要暂停\/停止计划/.test(src), 'F21：规则「执行中核实用 ask，不暂停计划」进 usage prompt');
+    ok(/待用户决策必须由插件直接弹原生卡/.test(src), 'F21：规则「决策点不得用聊天汇报替代原生卡」进 usage prompt');
+    ok(/修好后重跑检查.*重跑/.test(src), 'F21：规则「选重跑后插件直接重跑」进 usage prompt');
   }
 
   /* ---------- F22：暂停期间的收口不能丢（0.0.5 实弹复测抓到） ---------- */
@@ -4730,6 +4732,33 @@ function assertToolDefinition(def) {
         'PF-07：验收卡只给一句话，详情指向面板',
         JSON.stringify(acceptQuestion && { question: acceptQuestion.question, detail: acceptQuestion.detail }));
       ok(/function losslessValue/.test(fs.readFileSync(path.join(ROOT, 'index.js'), 'utf8')), 'PF-05：工具回执做 lossless JSON 清理');
+
+      /* 终检失败由 check 动作直接弹原生卡；用户选“修好后重跑检查”时本次调用内自动重跑。 */
+      const dCheck = tmp('native-check-retry');
+      fs.writeFileSync(path.join(dCheck, 'gate.txt'), 'WAIT');
+      createPlan(dCheck, '终检失败原生卡', {
+        steps: [{ title: '人工确认', files: ['gate.txt'] }],
+        checks: [{ file: 'gate.txt', contains: 'READY' }],
+      });
+      approvePlan(dCheck);
+      markTaskDone(dCheck, 'S1', '明确完成', { actor: 'agent' });
+      let checkPrompts = 0;
+      let checkRequest = null;
+      const hostCheck = await loadHost({
+        userQuestions: {
+          ask: async (request) => {
+            checkPrompts += 1;
+            checkRequest = request.questions[0];
+            fs.writeFileSync(path.join(dCheck, 'gate.txt'), 'READY');
+            return { answers: [{ id: checkRequest.id, selected: ['修好后重跑检查'] }] };
+          },
+        },
+      });
+      const checkOut = await hostCheck.tool.execute({ action: 'check', root: dCheck }, { agent: { id: 'session-check' } });
+      ok(checkPrompts === 1 && checkRequest && checkRequest.question === '终检未通过，请选择下一步。'
+        && checkOut.passed === true && loadState(dCheck).plan.status === 'awaiting-acceptance',
+        'PF-07：终检失败直接弹原生卡，选择重跑后本次调用内重跑并通过',
+        JSON.stringify({ prompts: checkPrompts, status: loadState(dCheck).plan.status, passed: checkOut.passed }));
     }
 
     /* R1（P0-1）：plan_id 必须真的生效，跨计划调用必须报错，不能静默改活动计划。 */
