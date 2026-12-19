@@ -739,7 +739,7 @@ export function planCard(plan, opts = {}) {
     lines.push('⏳ 已排队：当前计划收口（验收/退回/归档）后自动进入待批准；CLI 也可用 pf plans --activate 手动激活。');
     lines.push('注意：现在不要 pf approve —— approve 只作用于当前活动计划；等自动交棒，或用户用 CLI 激活。');
   } else if (opts.approvalHint !== false) {
-    lines.push('? 计划待批准：等用户明确说开始后 run，在 DSH 原生审批卡确认（CLI 备选：pf approve / pf reject 后重新 plan）。');
+    lines.push('? 计划待批准：下一步立即 run 发起 DSH 原生审批卡，不要停在聊天里等用户再发“开始”（CLI 备选：pf approve / pf reject 后重新 plan）。');
   }
   if (plan.root) lines.push(`项目根：${plan.root}`);
   lines.push(`领域 ${plan.domain} · ${MODE_LABEL[plan.mode] || plan.mode} · 预算 步${plan.budget.steps}/写${plan.budget.writes}/重试${plan.budget.retries}`);

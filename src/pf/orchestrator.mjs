@@ -97,7 +97,7 @@ const REASON_LABELS = {
   budget: '步数预算用完',
   'budget-writes': '写入预算用完',
   'high-risk': '高风险操作待确认',
-  'manual-work': '人工步骤待完成（做完后 pf done 或按产物自动收口）',
+  'manual-work': '人工步骤待完成（做完后由 AI 调 done 或用户明确确认；不按文件存在自动收口）',
   manual: '人工/AI 子任务待完成',
   failure: '子任务失败',
   checks: '验收检查未通过',
@@ -540,7 +540,7 @@ export function approvePlan(root, opts = {}) {
   plan.approvedBy = actor;
   /* 人点过「开始」= 对当前这份内容负责：清掉"改过待确认"标记，面板不再提示。 */
   delete plan.needsReconfirm;
-  /* 批准时的产物基线：自动收口只认"批准时还不存在"的产物，避免把老文件算到别人头上。 */
+  /* 批准时的产物基线：供“计划与现实”判断哪些产物是本轮新建的；不再据此自动收口任务。 */
   plan.baseline = {};
   for (const t of plan.tasks || []) {
     for (const f of t.intendedFiles || []) {
@@ -744,9 +744,6 @@ export function runPlan(root, opts = {}) {
     throw new Error(`步骤与批准时不一致，拒绝执行：${drift}。认可新步骤：pf approve --reapprove；看完整差异：pf plans ${plan.id}`);
   }
 
-  /* 先按仓库证据把"已经做完但没标"的人工步骤收口：进度不能攒到最后一块标。 */
-  if (autoCloseTasks(root, state, plan).length) saveState(root, state);
-
   const cmds = commandsFrom(root, state.settings || {});
   const ctx = {
     approved: false,
@@ -843,11 +840,11 @@ export function runPlan(root, opts = {}) {
     if (task.manual) {
       /*
        * 人工步骤不是"审批"，只是状态：还没做完就不往下走。
-       * 做完后由 done（或产物落盘后的证据自动收口）标记，再 run 继续——
+       * 做完后由 AI 的 done（或用户明确确认）标记，再 run 继续——
        * 不要把"你完成了吗"做成一张要用户点的审批卡（那会在人还没动手时就替人撒谎）。
        */
       state.reason = 'manual-work';
-      pushHistory(state, 'AwaitManualWork', `${task.id} 人工步骤待完成（做完 pf done ${task.id}，或产物落盘后自动收口）`);
+      pushHistory(state, 'AwaitManualWork', `${task.id} 人工步骤待完成（做完由 AI done ${task.id} 或用户确认；不按文件存在自动收口）`);
       return paused(root, state, results);
     }
     if (writesNow && (state.budget.usedWrites || 0) >= plan.budget.writes) {
@@ -1041,45 +1038,13 @@ export function directiveGate(root) {
 }
 
 /**
- * 进度纪律：做完一步就收口，不能攒到最后一块标。
- * 只有"批准时还不存在、现在已在盘上"的产物才算证据（防把老文件/别的步改过的文件算给这一步）。
- * 旧计划没有基线 → 不自动收口（用户点 ✓ 或 pf done）。
+ * 不按“产物文件已新建”自动收口人工步骤。
+ * 文件存在只代表有人在盘上建了文件，不代表这一步做的内容/验证已完成：
+ * 同一步草稿文件、前面步骤留下的空骨架、共享产物都会把它误判成完成。
+ * 进度必须由 AI 的 done 或用户操作明确落账；本函数保留为对账入口，恒返回空。
  */
-function autoCloseTasks(root, state, plan) {
-  if (!plan || !Array.isArray(plan.tasks)) return [];
-  if (!['approved', 'check-failed', 'awaiting-acceptance'].includes(plan.status)) return [];
-  const baseline = plan.baseline && typeof plan.baseline === 'object' ? plan.baseline : null;
-  if (!baseline) return [];
-  const acted = [];
-  for (const t of plan.tasks) {
-    if (t.done || t.skipped || t.superseded) continue;
-    if (!t.manual) continue;
-    const files = t.intendedFiles || [];
-    if (!files.length) continue;
-    let allFresh = true;
-    for (const f of files) {
-      const base = baseline[f];
-      if (!base || base.exists) { allFresh = false; break; } /* 批准时就有：不算这一步的产物 */
-      try { fs.statSync(path.resolve(root, f)); } catch { allFresh = false; break; }
-    }
-    if (!allFresh) continue;
-    t.done = true;
-    t.doneAt = new Date().toISOString();
-    t.doneBy = 'evidence';
-    t.doneNote = '仓库证据自动收口（产物在批准后新建）';
-    acted.push(t.id);
-    audit(root, { action: 'task.autodone', task: t.id, plan: plan.id, files });
-  }
-  if (acted.length) pushHistory(state, 'Reflect', `${acted.join('、')} 已按仓库证据自动收口`);
-  return acted;
-}
-
-/** 对外入口：读盘 → 自动收口 → 需要时保存。status/check/sync 都先过这一道。 */
-export function reconcileEvidence(root) {
-  const state = loadState(root);
-  const acted = autoCloseTasks(root, state, state.plan);
-  if (acted.length) saveState(root, state);
-  return acted;
+export function reconcileEvidence() {
+  return [];
 }
 
 /** 手动/自动复跑验收检查；通过则放行到待验收，失败则退回 Act。传 preflight 时只预检、不改状态。 */
@@ -2401,7 +2366,7 @@ export function statusCard(root) {
   if (plan && plan.status === 'awaiting-approval') {
     lines.push('待批准（准备阶段）：还没开始执行。可以继续读代码/图谱核对计划、补写项目图谱（长清单写成 .pairforge/ 下的输入文件再用 graph_file 传入）、用 rework/plan_edit 改目标与步骤；**工程文件在开始前也不限制**（计划没开始时插件不锁权限），但应先完善计划；如果为验证计划改了工程文件，要在对话里说明改了哪些，并让用户批准前看 diff。');
     lines.push('批准前核对改动：`git status --short` / `git diff`（待批准期间工程文件未受限，插件不替人看 diff）。');
-    if (plan.needsReconfirm) lines.push('⚠ 这份计划在待批准期间被修改过：需要用户重新确认后点「开始」。');
+    if (plan.needsReconfirm) lines.push('⚠ 这份计划在待批准期间被修改过：下一步立即 run 发起 DSH 原生审批卡，不要停在聊天里等开始。');
   }
 
   /* 用户约束（面板/命令行加的方向）：AI 每次 status 都必须看到；可能违反时点名。 */
@@ -2515,7 +2480,7 @@ export function statusCard(root) {
     if (plan.checksOverridden) risks.push(`用户明确覆盖了未通过的验收检查（${plan.checkOverrideNote || '无备注'}）`);
     if (!risks.length) risks.push('（无已知风险；仍建议按上面两节自查）');
     for (const r of risks) lines.push(`     · ${r}`);
-    lines.push('  4) 验收操作：在 DSH 原生验收审批卡点「验收通过」或「退回修改」（用户确认后 AI 可调 accept 触发审批卡；CLI 备选 pf accept / pf reject / pf rollback）');
+    lines.push('  4) 验收操作：AI 立即调 accept 发起 DSH 原生验收审批卡，由用户在卡上点「验收通过」或「退回修改」（CLI 备选 pf accept / pf reject / pf rollback）');
     lines.push('  未执行 accept 之前，本计划不会被标记为完成。');
   }
 
@@ -2563,7 +2528,7 @@ function nextStepLines(state, plan, pending) {
     return lines;
   }
   if (plan.status === 'awaiting-approval') {
-    lines.push('  · 等用户明确说开始后 run，在 DSH 原生审批卡批准/退回（CLI 备选：pf approve / pf reject）');
+    lines.push('  · 立即 run 发起 DSH 原生审批卡，不要停在聊天里等用户再发“开始”（CLI 备选：pf approve / pf reject）');
     return lines;
   }
   if (['approved', 'check-failed', 'paused'].includes(plan.status)) {
@@ -2571,7 +2536,7 @@ function nextStepLines(state, plan, pending) {
     return lines;
   }
   if (plan.status === 'awaiting-acceptance') {
-    lines.push('  · 在 DSH 原生验收审批卡验收/退回（CLI 备选：pf accept / pf reject）');
+    lines.push('  · 立即调 accept 发起 DSH 原生验收审批卡，由用户验收/退回（CLI 备选：pf accept / pf reject）');
     return lines;
   }
   lines.push(`  · 计划已收口（${plan.status}）：pf plans 看历史，pf plan "<新目标>" 开新计划`);

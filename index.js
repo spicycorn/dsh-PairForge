@@ -1013,13 +1013,13 @@ function panelActionNotice(action, input) {
     case 'resume': return `【PairForge 面板】用户已恢复计划 ${id}。请继续执行（run）。`;
     case 'stop': return `【PairForge 面板】用户已终止计划 ${id}${withNote}。请停止，不要再执行。`;
     case 'done': return `【PairForge 面板】用户已把 ${id} 标记完成${withNote}。${value.pfPhase === 'AwaitAcceptance'
-      ? '全部步骤已收口，插件已自动跑终检并进入待验收：请在 DSH 原生验收审批卡由用户点验收（AI 不能静默代验收，也不要自己宣布完成）。'
+      ? '全部步骤已收口，插件已自动跑终检并进入待验收：AI 必须立即调 accept 发起 DSH 原生验收审批卡（用户点验收才生效；AI 不能静默代验收，也不要自己宣布完成）。'
       : '请继续。'}`;
     case 'skip': return `【PairForge 面板】用户跳过了 ${id}${withNote}。请继续。`;
     case 'reorder': return `【PairForge 面板】用户调整了 ${id} 的步骤顺序。请按新顺序继续（run）。`;
     case 'reopen': return `【PairForge 面板】用户重开了 ${id}${withNote}。请按新要求补做，然后等用户收口。`;
     case 'reorderPlans': return '【PairForge 面板】用户调整了排队计划顺序（排在前面的优先）。请按新顺序安排后续工作。';
-    case 'reviewPlan': return `【PairForge 面板】用户请你继续核对/完善计划 ${id || value.plan || ''}（还没开始执行）：先读代码与项目图谱，逐项核对步骤覆盖、文件范围、验收判据；需要改就用 rework / plan_edit 改计划，补图谱可写 .pairforge/ 下的输入文件再用 graph_file 传入。计划没开始前工程文件不拦（如果为验证改了，要在对话里说明、让用户批准前看 diff）；核对完告诉用户可以点「开始」。`;
+    case 'reviewPlan': return `【PairForge 面板】用户请你继续核对/完善计划 ${id || value.plan || ''}（还没开始执行）：先读代码与项目图谱，逐项核对步骤覆盖、文件范围、验收判据；需要改就用 rework / plan_edit 改计划，补图谱可写 .pairforge/ 下的输入文件再用 graph_file 传入。计划没开始前工程文件不拦（如果为验证改了，要在对话里说明、让用户批准前看 diff）；核对完立即 run 发起 DSH 原生审批卡，不要停在聊天里等开始。`;
     /* 不再静默：任何没单独写文案的面板动作，也要让 AI 知道"用户点了什么"，备注一并带上。 */
     default: return `【PairForge 面板】用户执行了面板动作 ${action}${id ? `（对象 ${id}）` : ''}${withNote}。请据此继续。`;
   }
@@ -1821,22 +1821,22 @@ function warningText(list) {
 const PAIRFORGE_USAGE_PROMPT = [
   '本会话做工程任务时，用 pairforge 管流程，不要绕过它。',
   '- 只读操作（读文件、git status、查日志）随时可做，不受审批影响；改文件受插件管。',
-  '- 先 plan，人批准后 run。**计划建好后保持待批准；等用户明确说开始，AI 调 run 时才在 DSH 原生审批卡确认**，不要指向插件面板按钮。计划里声明的文件用于影响评估与验收，**插件不再按文件范围硬拦**（0.1.5 边界功能删除）；系统关键路径仍由插件保护，其余交给 DSH 沙箱。改到计划外要在回执里说明。',
+  '- 先 plan，人批准后 run。**计划建好后不要停在聊天里等用户再发“开始”：立即调用 run 发起 DSH 原生审批卡**；run 只出示申请，用户点批准后才执行。不要指向插件面板按钮。计划里声明的文件用于影响评估与验收，**插件不再按文件范围硬拦**（0.1.5 边界功能删除）；系统关键路径仍由插件保护，其余交给 DSH 沙箱。改到计划外要在回执里说明。',
   '- **计划必须可审、可执行**：plan 时同时给 `plan_table`（每行「步骤 | 文件 | 改动内容 | 验收」，四列缺一不许提交）和 `self_check`（边界/失败模式/反例/验收四项，写空话会被逐项拒）。不声明 steps 时，计划表的每一行就是步骤（1:1 进队列）。',
   '- **先想清楚再动手**：plan 前把"改哪些文件、每块改什么、文件之间什么关系、边界在哪、怎么验收"一次想全，自检 1–2 轮再交计划；用 arch 声明文件与关系（进度地图按它长）。想清楚 ≠ 无限空转：两轮内收敛。',
-  '- **不明确就问，不要猜**：需求有歧义、范围拿不准、验收标准没说清、有多种合理做法时——先用 ask 升决策卡或在对话里提问，拿到答复再 plan。猜出来的计划被打回，比晚一步问贵得多。',
-  '- **验收不是你的动作**：所有步骤收口后插件会自动跑终检并进入待验收；在 DSH 原生验收审批卡由用户点「验收通过/退回修改」。用户已在对话明确表态后，AI 可调 accept 触发审批卡，但必须用户点击确认；绝不能在聊天里宣布"已完成"。',
+  '- **不明确就问，不要猜**：需求有歧义、范围拿不准、验收标准没说清、有多种合理做法时——先用 ask 升决策卡或在对话里提问，拿到答复再 plan。**执行中需要核实任何事，直接用 ask 走 DSH 原生提问卡；不要暂停/停止计划或停在聊天里等确认**——暂停/停止会触发自动继续，反而浪费一轮对话。猜出来的计划被打回，比晚一步问贵得多。',
+  '- **验收不是你的动作**：所有步骤收口后插件会自动跑终检并进入待验收；**AI 必须立即调用 accept 发起 DSH 原生验收审批卡**，不要只在聊天里汇报完成，也不要停在待验收等用户再发消息。必须由用户在卡上点「验收通过/退回修改」，绝不能在聊天里宣布"已完成"。',
   '- **执行中要开新计划直接 plan**：它会自动排队，当前计划收口后自动交棒为待批准。不要对排队计划 approve（approve 只作用于当前活动计划）。用户口述排队顺序时用 plans(plan_op=reorder, plan_order=[...]) 自己排好；排队计划的步骤文字用 rework(plan_id=计划 id, task=Sx) 改，别删除重建。',
-  '- **计划待批准 = 准备阶段，不是执行，也不是被锁死**：交计划后先自己对照代码/图谱核对一遍（步骤是否覆盖、文件范围、验收判据），发现偏差用 rework/plan_edit 改，再等用户明确说开始、run 时走 DSH 审批卡。这期间可以继续读代码、补项目图谱（长清单写成 `.pairforge/` 下的输入文件再用 graph_file 传入）、改目标/步骤文字；**工程文件在开始前也不限制**（0.1.5 起：计划没开始前不锁权限），但不要抢跑——先完善计划；如果为了验证计划改了工程文件，必须在对话里说明改了哪些、为什么，并让用户批准前看 diff。',
+  '- **计划待批准 = 准备阶段，不是执行，也不是被锁死**：交计划后先自己对照代码/图谱核对一遍（步骤是否覆盖、文件范围、验收判据），发现偏差用 rework/plan_edit 改；核对完立即 run 发起 DSH 审批卡，不要停在聊天里等开始。这期间可以继续读代码、补项目图谱（长清单写成 `.pairforge/` 下的输入文件再用 graph_file 传入）、改目标/步骤文字；**工程文件在开始前也不限制**（0.1.5 起：计划没开始前不锁权限），但不要抢跑——先完善计划；如果为了验证计划改了工程文件，必须在对话里说明改了哪些、为什么，并让用户批准前看 diff。',
   '- **每次验收后必须更新项目图谱**：验收的唤醒消息会带「请更新项目图谱…」，按它用 pairforge(graph) 补写——先 graph get 看现有内容，再 graph update 整份写回（那是全量替换，别把用户改过的措辞覆盖掉）。每条功能要写白话 + 术语 + 归属文件，归属文件是地图联动唯一的依据，漏了就认不出影响。',
   '- **开工前先读图谱**：graph get 会给出功能→文件夹→文件的三层图，以及静态解析 import 得到的真实依赖。先用它搞清楚这项目有什么、要改的东西属于哪个功能、改了会牵动谁，再 plan；不要靠猜目录结构开工。',
   '- **图谱的真实性是硬要求**：文件名、归属、依赖线都来自真实代码。没证据就别写条目、别编功能名；写不清楚白话就留空并标 needsReview。一条假功能会让后来的人走错路。',
-  '- **只做计划内的事**：想"顺手"多改点别的，先停手，用 ask（走 DSH 原生提问卡）问用户——AI 擅自发挥是这套插件要治的头号病，多做一步可能让整轮返工。',
-  '- **计划没走完不许停**：一次批准 = 一次连跑到底。只要还有未完成步骤，就必须继续执行；只有真门禁（待用户批准 / 待决策 / 终检红 / 预算触顶 / 写入失败）才能停，且必须在回执里说清卡在哪一步。回执里出现「还剩 N 步未完成」时，那句话就是命令，不是提示。',
+  '- **只做计划内的事**：想"顺手"多改点别的，先用 ask（走 DSH 原生提问卡）问用户，不要停止计划——AI 擅自发挥是这套插件要治的头号病，多做一步可能让整轮返工。',
+  '- **计划没走完不许停**：一次批准 = 一次连跑到底。只要还有未完成步骤，就必须继续执行；只有真门禁（待用户批准 / 待决策 / 终检红 / 预算触顶 / 写入失败）才能停，且必须在回执里说清卡在哪一步。**需要核实事实用 ask，不要用暂停/停止计划换取确认**；回执里出现「还剩 N 步未完成」时，那句话就是命令，不是提示。',
   '- 工作区内加文件/改文件：用 rework 把文件挂进步骤（免审、直接生效）；工作区外一律先 ask 申请。',
   '- 做错了用 reopen 标回未完成（连带同文件步骤与相关检查一起回退成灰）；发现设计不合理用 rework 改内容。别硬着头皮往下走。',
-  '- 需要用户审批的只有：计划批准、高风险步骤、验收/退回、决策卡（失败/检查/预算/重批）。**阶段进度不需要审批**：工具步骤由 run 自动标，人工步做 done 或产物落盘自动收口。',
-  '- **批准 / 退回 / 回答决策是用户专属**：AI 只能在 DSH 原生审批/提问卡让用户回答；用户明确表态后 AI 可调 accept 触发验收审批卡。pf approve/pf decide/pf accept 仅作 CLI 备选。',
+  '- 需要用户审批的只有：计划批准、高风险步骤、验收/退回、决策卡（失败/检查/预算/重批）。**阶段进度不需要审批**：工具步骤由 run 自动标，人工步必须由 AI 或用户明确 done；仅凭文件存在不自动收口。',
+  '- **批准 / 退回 / 回答决策是用户专属**：AI 只能在 DSH 原生审批/提问卡让用户回答；**所有步骤完成且终检通过后，AI 必须立即调 accept 发起验收审批卡**，用户点击确认才入账。pf approve/pf decide/pf accept 仅作 CLI 备选。',
   '- **所有审批/验收/决策文案一律指向 DSH 原生审批/提问卡或对话确认，不得写「到面板点」「面板待审里处理」**；面板只用于看项目详情/地图/计划状态。',
   '- 每完成一个阶段（一步或一组检查）就调用一次 pairforge status（或 run），让进度与状态实时更新，不要连着做很多步却不更新。',
   '- **进度是硬约束**：每完成一步立刻 done（工具步骤由 run 自动标，人工步、自己动手的步由你立刻标）——用户要能实时看到进度，不能攒到最后一块标。用户也可用 CLI 覆盖。',
@@ -2213,7 +2213,7 @@ export function apply(ctx) {
 
   ctx.effect(() => ctx.tools.register({
     name: 'pairforge',
-    description: '有边界的 AI 软件工程助手：计划需用户批准，执行有预算与观测，验收检查全绿且用户验收后才算完成。AI 可用动作：init/status/plan/plan_edit/run/check/done/reopen/rework/rollback/checkpoints/plans/audit/budget/supersede/sync/ask/directive/graph/tools/takeover；approve/reject/decide 是用户专属（AI 调用会被拒）；accept 可由 AI 发起，但必须由用户在 DSH 原生验收审批卡点击确认。plan 时用 arch 声明文件与关系（先想清改哪些文件、每块改什么、彼此什么关系）；做错了用 reopen 标回未完成，设计不合理用 rework 改内容。done 是 AI 的进度义务：每完成一步立即标（用户也可用 CLI 覆盖）。空目录/无 git 项目先用 init 初始化。plan 的 steps 原样 1:1 进执行队列；**带 tool 的写类步骤一步只能写一个文件，人工/AI 步骤可挂多个文件**；没声明 files 的步骤会在卡上提示"无法自动对账"；run 的预检不作为门禁，终检才是门禁；预算触顶回执带进度，可用 budget 一次性设定；audit/checkpoints 带 export 可把过程证据导出成仓库内普通文件；插件外干完的活可用 sync 对表仓库写回进度；需要人拍板的事用 ask 走 DSH 原生提问卡；用户聊天里给的约束用 directive 记录；待决期间工程文件会被停住（只读不受影响；`.pairforge/` 下的输入/暂存文件仍可写——图谱/计划的长清单先写那里再用 *_file 传入）；计划声明的文件只用于影响评估/验收，**插件不再按文件范围硬拦**（0.1.5 边界功能删除；系统关键路径仍保护，其余交给 DSH 沙箱）。**计划待批准是准备阶段**：可以先自己核对/完善计划、补图谱、改目标与步骤；**工程文件在开始前也不限制**（0.1.5 定稿；改了要说明、让用户批准前看 diff）。**带 plan_id 的动作必须命中目标计划**：执行类只认当前活动计划，rework/reopen/supersede/plan_edit 可指向排队计划；用户口述排队顺序时用 plans(plan_op=reorder, plan_order=[...]) 自己排好，不要删除重建。改计划目标用 plan_edit（会保留待批准态，等用户说开始后 run 时由 DSH 审批卡确认）。长内容不要内联：写成项目内文件后用 plan_md / plan_file / graph_md / graph_file 传路径。未传 root 时按「本会话已绑 → 宿主会话目录 → 最近根」回退，找不到再报错要 root。',
+    description: '有边界的 AI 软件工程助手：计划后用 run 申请批准、完成后立即 accept 申请验收、执行中核实用 ask 且不暂停计划；计划需用户批准，执行有预算与观测，验收检查全绿且用户验收后才算完成。AI 可用动作：init/status/plan/plan_edit/run/check/done/reopen/rework/rollback/checkpoints/plans/audit/budget/supersede/sync/ask/directive/graph/tools/takeover；approve/reject/decide 是用户专属（AI 调用会被拒）；accept 可由 AI 发起，但必须由用户在 DSH 原生验收审批卡点击确认。plan 时用 arch 声明文件与关系（先想清改哪些文件、每块改什么、彼此什么关系）；做错了用 reopen 标回未完成，设计不合理用 rework 改内容。done 是 AI 的进度义务：每完成一步立即标（用户也可用 CLI 覆盖）。空目录/无 git 项目先用 init 初始化。plan 的 steps 原样 1:1 进执行队列；**带 tool 的写类步骤一步只能写一个文件，人工/AI 步骤可挂多个文件**；没声明 files 的步骤会在卡上提示"无法自动对账"；run 的预检不作为门禁，终检才是门禁；预算触顶回执带进度，可用 budget 一次性设定；audit/checkpoints 带 export 可把过程证据导出成仓库内普通文件；插件外干完的活可用 sync 对表仓库写回进度；需要人拍板/核实事实用 ask 走 DSH 原生提问卡；不要暂停或停止计划；用户聊天里给的约束用 directive 记录；待决期间工程文件会被停住（只读不受影响；`.pairforge/` 下的输入/暂存文件仍可写——图谱/计划的长清单先写那里再用 *_file 传入）；计划声明的文件只用于影响评估/验收，**插件不再按文件范围硬拦**（0.1.5 边界功能删除；系统关键路径仍保护，其余交给 DSH 沙箱）。**计划待批准是准备阶段**：可以先自己核对/完善计划、补图谱、改目标与步骤；**工程文件在开始前也不限制**（0.1.5 定稿；改了要说明、让用户批准前看 diff）。**带 plan_id 的动作必须命中目标计划**：执行类只认当前活动计划，rework/reopen/supersede/plan_edit 可指向排队计划；用户口述排队顺序时用 plans(plan_op=reorder, plan_order=[...]) 自己排好，不要删除重建。改计划目标用 plan_edit（会保留待批准态，随后立即 run 发起 DSH 审批卡，不要停在聊天里等开始）。长内容不要内联：写成项目内文件后用 plan_md / plan_file / graph_md / graph_file 传路径。未传 root 时按「本会话已绑 → 宿主会话目录 → 最近根」回退，找不到再报错要 root。',
     parameters: {
       type: 'object',
       properties: {
@@ -2482,13 +2482,13 @@ export function apply(ctx) {
               : (noPlain
                 ? `⚠ 图谱 ${explainDoc.capabilities.length} 条里有 ${noPlain} 条还没写白话（${todo.join('、')}${noPlain > todo.length ? '…' : ''}）——多半是扫目录生成的骨架，名字可能不准：graph get 看依据，再 graph update 校措辞并补白话。`
                 : ''));
-          /* PF-02：plan 本身绝不自动转 Act。计划保持待批准；等用户明确说开始、
-           * AI 调 run 时才由 DSH 原生审批卡请求确认（用户点批准才进入 approved）。 */
+          /* PF-02：plan 本身绝不自动转 Act，也不自动通过。
+           * 计划保持待批准；下一步由 AI 立即 run 发起 DSH 原生审批卡（用户点批准才进入 approved）。 */
           const queuedNow = ((loadState(root).plans || {}).queued || []);
           const queuePos = plan.status === 'queued' ? queuedNow.findIndex((item) => item && item.id === plan.id) + 1 : 0;
           const statusLine = plan.status === 'queued'
             ? `计划 ${plan.id} 已排队（第 ${queuePos || queuedNow.length} 位）；当前计划收口后自动交棒为待批准。`
-            : `计划 ${plan.id} 已建，仍待批准；等你明确说开始后再 run。run 时会在 DSH 原生审批卡请求批准，不会自动进入 Act。`;
+            : `计划 ${plan.id} 已建，仍待批准。**下一步：立即调用 run 发起 DSH 原生审批卡**，不要停在聊天里等用户再发“开始”；用户点批准后才进入 Act。`;
           return result([planCard(plan), nag, statusLine].filter(Boolean).join('\n'), { plan, root, version: getVersionInfo().version, question: questionForState(root) });
         }
         case 'run': {
@@ -2678,14 +2678,18 @@ export function apply(ctx) {
           const waitNote = out.paused && waitedMs > 0 ? waitText(waitedMs) : '';
           /* 执行纪律：计划没走完就自己停是不允许的——回执里把"还剩几步"顶在最前面。 */
           let mustContinue = '';
+          let nextCard = '';
           try {
             const st = loadState(root);
             const tasksLeft = ((st.plan && st.plan.tasks) || []).filter((t) => !t.done && !t.skipped && !t.superseded);
             if (!out.paused && tasksLeft.length) {
               mustContinue = `⚠ 还有 ${tasksLeft.length} 步未完成（${tasksLeft.slice(0, 4).map((t) => t.id).join('、')}${tasksLeft.length > 4 ? '…' : ''}）：必须继续执行，不要向用户汇报后停手。`;
             }
+            if (st.plan && st.plan.status === 'awaiting-acceptance') {
+              nextCard = '**下一步：立即调用 accept 发起 DSH 原生验收审批卡**，不要只在聊天里汇报完成，也不要等用户再发消息。';
+            }
           } catch { /* 读不到状态就不加这句，别影响主回执 */ }
-          return result([questionText(out.question), mustContinue, waitNote, head, preflightText, supersededText, checkText, timingText, warningText(warnings), ...(out.progress || [])].filter(Boolean).join('\n'), {
+          return result([questionText(out.question), mustContinue, nextCard, waitNote, head, preflightText, supersededText, checkText, timingText, warningText(warnings), ...(out.progress || [])].filter(Boolean).join('\n'), {
             paused: !!out.paused, phase: out.phase, reason: out.reason || '',
             question: out.question,
             pending: out.pending, results: out.results, checks, decisions: out.decisions,
@@ -2750,7 +2754,7 @@ export function apply(ctx) {
           const answer = await nativeAsk(exec, {
             id: 'pairforge-accept',
             header: '计划验收',
-            question: `用户表示验收 ${before.plan.id}，是否确认通过？`,
+            question: `计划 ${before.plan.id} 已完成，是否验收通过？`,
             detail: '详情见 PairForge 面板的「计划」和「地图」页。',
             options: [acceptLabel, returnLabel],
             intent: { kind: 'approval', approve: acceptLabel, reject: returnLabel },
@@ -2868,7 +2872,7 @@ export function apply(ctx) {
           const q = questionForState(root);
           return result([
             `✔ 计划 ${out.plan.id} 目标已更新：${out.plan.goal}`,
-            out.plan.needsReconfirm ? '这份计划还在待批准：等用户明确说开始后 run，在 DSH 原生审批卡确认。' : '',
+            out.plan.needsReconfirm ? '这份计划还在待批准：立即 run 发起 DSH 原生审批卡，不要停在聊天里等用户再发“开始”。' : '',
             questionText(q),
           ].filter(Boolean).join('\n'), { plan: out.plan, changed: out.changed, question: q, root });
         }
@@ -2879,7 +2883,7 @@ export function apply(ctx) {
             steps: budgetValue('steps'), writes: budgetValue('writes'), retries: budgetValue('retries'), note: args.note || '',
           });
           const nextStep = out.plan.status === 'awaiting-acceptance'
-            ? '下一步：在 DSH 原生验收审批卡由用户验收（或 CLI 备选 pf accept --note "…"）'
+            ? '下一步：立即调用 accept 发起 DSH 原生验收审批卡（用户点验收才生效；CLI 备选 pf accept --note "…"）'
             : '下一步：run 继续（待决问题在 DSH 原生审批/提问卡回答）';
           const lines = [
             `✔ 预算已更新：${out.plan.id} — 步 ${out.budget.steps} / 写 ${out.budget.writes} / 重试 ${out.budget.retries}`,

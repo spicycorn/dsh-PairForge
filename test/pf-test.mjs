@@ -2850,11 +2850,12 @@ function assertToolDefinition(def) {
     ok(askOut && askOut.decision && askOut.decision.kind === 'ask' && /附：out\.txt/.test(String(askOut.decision.message || '')), 'F13：ask+files 只作问题附注（不再升起范围决策）', JSON.stringify(askOut && askOut.decision && askOut.decision.kind));
     decide(proj, askOut.decision.id, 'A', { actor: 'human' });
     ok(guard({ name: 'write', arguments: { file: 'out.txt' }, agent: { id: 'session-Z' } }) === undefined, 'F13：计划外文件始终放行');
-    /* F13：做完的人工步骤由仓库证据自动收口（不能攒到最后一块标）。 */
+    /* F13：文件存在不等于步骤完成；人工步必须明确 done。 */
     fs.writeFileSync(path.join(proj, 'in.txt'), 'in');
     await tool.execute({ action: 'status', root: proj }, { agent: { id: 'session-Z' } });
     const afterStatus = loadState(proj).plan.tasks[0];
-    ok(afterStatus.done === true && afterStatus.doneBy === 'evidence', 'F13：做完的人工步骤自动收口（doneBy=evidence）', JSON.stringify({ done: afterStatus.done, by: afterStatus.doneBy }));
+    ok(afterStatus.done !== true, 'F13：只有产物文件存在时人工步骤不自动收口（防空骨架/共享产物假完成）', JSON.stringify({ done: afterStatus.done, by: afterStatus.doneBy }));
+    markTaskDone(proj, 'S1', '明确完成', { actor: 'agent' });
     /* 写命令也不再按计划范围拦（边界功能删除）。 */
     const shellScope = guard({ name: 'pwsh', arguments: { command: `Set-Content -Path '${path.join(proj, 'out2.txt')}' -Value x` }, agent: { id: 'session-Z' } });
     ok(shellScope === undefined, 'F13：写命令不再按计划范围拦', JSON.stringify(shellScope && shellScope.reason));
@@ -3037,9 +3038,23 @@ function assertToolDefinition(def) {
     reconcileEvidence(d);
     const st = loadState(d);
     ok(st.plan.tasks[0].done !== true, 'F16：批准时就有的文件不会被自动收口');
-    ok(st.plan.tasks[1].done === true && st.plan.tasks[1].doneBy === 'evidence', 'F16：批准后新建的产物自动收口');
+    ok(st.plan.tasks[1].done !== true, 'F16：批准后新建的产物也不自动收口（必须明确 done）');
+    markTaskDone(d, 'S2', '明确完成', { actor: 'agent' });
     reopenTask(d, 'S2');
     ok(loadState(d).plan.tasks[1].done === false, 'F16：重开一步清掉完成标记');
+    const dShared = tmp('f16-shared-product');
+    createPlan(dShared, '共享产物', {
+      steps: [
+        { title: 'A1 建空表骨架', files: ['table.md'] },
+        { title: 'A2 真机冒烟', files: ['table.md'] },
+        { title: 'A3 填实测结果', files: ['table.md'] },
+      ],
+    });
+    approvePlan(dShared);
+    fs.writeFileSync(path.join(dShared, 'table.md'), '| 项 | 结果 |\n| --- | --- |\n| 1 | 未测 |\n');
+    reconcileEvidence(dShared);
+    const shared = loadState(dShared).plan.tasks;
+    ok(shared.every((t) => t.done !== true), 'F16：A1 写空表骨架后 A1/A2/A3 都不因共享产物自动完成', JSON.stringify(shared.map((t) => [t.id, t.done, t.doneBy])));
     const raw = JSON.parse(fs.readFileSync(statePath(d, 'state.json'), 'utf8'));
     delete raw.plans.active.tasks[0].id;
     fs.writeFileSync(statePath(d, 'state.json'), JSON.stringify(raw));
@@ -3319,6 +3334,9 @@ function assertToolDefinition(def) {
     ok(/不明确就问，不要猜/.test(src), 'F21：规则「不明确必须提问」进 usage prompt');
     ok(/验收不是你的动作/.test(src), 'F21：规则「验收由插件发起」进 usage prompt');
     ok(/执行中要开新计划直接 plan/.test(src), 'F21：规则「排队与交棒」进 usage prompt');
+    ok(/立即调用 run 发起 DSH 原生审批卡/.test(src), 'F21：规则「计划后立即 run 申请批准」进 usage prompt');
+    ok(/必须立即调用 accept 发起 DSH 原生验收审批卡/.test(src), 'F21：规则「完成后立即 accept 申请验收」进 usage prompt');
+    ok(/不要暂停\/停止计划/.test(src), 'F21：规则「执行中核实用 ask，不暂停计划」进 usage prompt');
   }
 
   /* ---------- F22：暂停期间的收口不能丢（0.0.5 实弹复测抓到） ---------- */
