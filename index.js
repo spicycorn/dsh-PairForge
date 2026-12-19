@@ -274,7 +274,7 @@ async function nativePlanApproval(exec, root, plan) {
     id: 'pairforge-plan-approval',
     header: '计划批准',
     question: `是否批准计划 ${plan.id} 并开始执行？`,
-    detail: planCard(plan),
+    detail: '详情见 PairForge 面板的「计划」页。',
     options: [approveLabel, rejectLabel],
     intent: { kind: 'approval', approve: approveLabel, reject: rejectLabel },
   });
@@ -2579,7 +2579,7 @@ export function apply(ctx) {
                 id: 'pairforge-acceptance',
                 header: '计划验收',
                 question: `计划 ${before.plan.id} 已完成，是否验收通过？`,
-                detail: planCard(before.plan),
+                detail: '详情见 PairForge 面板的「计划」和「地图」页。',
                 options: [acceptLabel, returnLabel],
                 intent: { kind: 'approval', approve: acceptLabel, reject: returnLabel },
               });
@@ -2751,7 +2751,7 @@ export function apply(ctx) {
             id: 'pairforge-accept',
             header: '计划验收',
             question: `用户表示验收 ${before.plan.id}，是否确认通过？`,
-            detail: planCard(before.plan),
+            detail: '详情见 PairForge 面板的「计划」和「地图」页。',
             options: [acceptLabel, returnLabel],
             intent: { kind: 'approval', approve: acceptLabel, reject: returnLabel },
           });

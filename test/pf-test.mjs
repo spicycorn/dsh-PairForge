@@ -4646,11 +4646,13 @@ function assertToolDefinition(def) {
     {
       const dNative = tmp('native-approval');
       let prompts = 0;
+      let approvalQuestion = null;
       const hostNative = await loadHost({
         userQuestions: {
           ask: async (request) => {
             prompts += 1;
             const question = request.questions[0];
+            approvalQuestion = question;
             return { answers: [{ id: question.id, selected: [question.intent && question.intent.kind === 'approval' ? question.intent.approve : '批准开始'] }] };
           },
         },
@@ -4676,6 +4678,11 @@ function assertToolDefinition(def) {
       /* PF-02：等用户明确开始后，run 才弹 DSH 审批卡；批准后才进入执行。 */
       await hostNative.tool.execute({ action: 'run', root: dNative, max_steps: 0 }, { agent: { id: 'session-native' } });
       ok(prompts === 1 && loadState(dNative).plan.status === 'approved', 'PF-02：run 时才用原生审批卡批准计划', JSON.stringify(loadState(dNative).plan && loadState(dNative).plan.status));
+      ok(approvalQuestion && approvalQuestion.question.split('\n').length === 1
+        && approvalQuestion.detail.length < 80 && /面板/.test(approvalQuestion.detail)
+        && !/边界|失败模式/.test(approvalQuestion.detail),
+        'PF-07：批准卡只给一句话，详情指向面板',
+        JSON.stringify(approvalQuestion && { question: approvalQuestion.question, detail: approvalQuestion.detail }));
 
       /* PF-06：用户已在对话表示验收后，AI 调 accept 会弹 DSH 审批卡；用户点确认才入账。 */
       const dAccept = tmp('native-accept');
@@ -4686,10 +4693,12 @@ function assertToolDefinition(def) {
       runPlan(dAccept);
       const awaiting = loadState(dAccept).plan;
       let acceptPrompts = 0;
+      let acceptQuestion = null;
       const hostAccept = await loadHost({
         userQuestions: {
           ask: async (request) => {
             acceptPrompts += 1;
+            acceptQuestion = request.questions[0];
             return { answers: [{ id: request.questions[0].id, selected: ['验收通过'] }] };
           },
         },
@@ -4697,6 +4706,11 @@ function assertToolDefinition(def) {
       const acceptedNative = await hostAccept.tool.execute({ action: 'accept', root: dAccept, note: '用户已在对话表示验收通过' }, { agent: { id: 'session-native-accept' } });
       ok(awaiting && awaiting.status === 'awaiting-acceptance' && acceptPrompts === 1 && acceptedNative.plan.status === 'accepted',
         'PF-06：accept 通过 DSH 原生审批卡确认后才验收', JSON.stringify(acceptedNative.plan && acceptedNative.plan.status));
+      ok(acceptQuestion && acceptQuestion.question.split('\n').length === 1
+        && acceptQuestion.detail.length < 80 && /面板/.test(acceptQuestion.detail)
+        && !/边界|失败模式/.test(acceptQuestion.detail),
+        'PF-07：验收卡只给一句话，详情指向面板',
+        JSON.stringify(acceptQuestion && { question: acceptQuestion.question, detail: acceptQuestion.detail }));
       ok(/function losslessValue/.test(fs.readFileSync(path.join(ROOT, 'index.js'), 'utf8')), 'PF-05：工具回执做 lossless JSON 清理');
     }
 

@@ -14,8 +14,9 @@
   - **PF-05**：工具输出做 lossless JSON 清理（去 undefined/非有限数/断环）；排队计划回执带 id 与队列位次。
   - **PF-06**：AI 调 `accept` 时弹 DSH 原生验收审批卡，用户点确认才入账；无原生服务仍拒绝，不能静默代验收。
   - **PF-07**：统一清理审批/验收/决策的旧面板文案；系统提示、状态下一步、计划卡、问题选项、README/DETAIL 都改为「DSH 原生审批/提问卡」为主，`pf approve/decide/accept` 只标注为 CLI 备选；`questionText` 不再让 AI 去另调 `ask_user_question`，也不再指向插件面板按钮。
+  - **审批/验收卡精简**：DSH 原生批准卡、验收卡只保留一句话问题和面板指引，完整计划表/自检不再铺进卡片。
   - **PF-04**：无图谱仍允许建计划，但会保留“先补图谱”的明确警告（这是前置准备，不是静默通过）。
-- **验证**：`node test/pf-test.mjs` **1434 通过 / 0 失败**；`node test/live-matrix.mjs` **68 绿 / 0 红 / 13 待人点**；重载后 `status` 为 v0.2.0。
+- **验证**：`node test/pf-test.mjs` **1436 通过 / 0 失败**；`node test/live-matrix.mjs` **68 绿 / 0 红 / 13 待人点**；重载后 `status` 为 v0.2.0。
 
 ## 0.1.7 — 2026-12-13（DSH 0.3.0-rc.1 适配 / N11 计划表编辑 / N12 选项展开 / 版本自证彻底修复）
 
