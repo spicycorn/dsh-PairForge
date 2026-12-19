@@ -4733,7 +4733,7 @@ function assertToolDefinition(def) {
         JSON.stringify(acceptQuestion && { question: acceptQuestion.question, detail: acceptQuestion.detail }));
       ok(/function losslessValue/.test(fs.readFileSync(path.join(ROOT, 'index.js'), 'utf8')), 'PF-05：工具回执做 lossless JSON 清理');
 
-      /* 终检失败由 check 动作直接弹原生卡；用户选“修好后重跑检查”时本次调用内自动重跑。 */
+      /* 终检失败由 check 动作直接弹原生卡；选“修好后重跑检查”先交给 AI 找原因修复，不自动重跑。 */
       const dCheck = tmp('native-check-retry');
       fs.writeFileSync(path.join(dCheck, 'gate.txt'), 'WAIT');
       createPlan(dCheck, '终检失败原生卡', {
@@ -4749,16 +4749,46 @@ function assertToolDefinition(def) {
           ask: async (request) => {
             checkPrompts += 1;
             checkRequest = request.questions[0];
-            fs.writeFileSync(path.join(dCheck, 'gate.txt'), 'READY');
             return { answers: [{ id: checkRequest.id, selected: ['修好后重跑检查'] }] };
           },
         },
       });
       const checkOut = await hostCheck.tool.execute({ action: 'check', root: dCheck }, { agent: { id: 'session-check' } });
       ok(checkPrompts === 1 && checkRequest && checkRequest.question === '终检未通过，请选择下一步。'
-        && checkOut.passed === true && loadState(dCheck).plan.status === 'awaiting-acceptance',
-        'PF-07：终检失败直接弹原生卡，选择重跑后本次调用内重跑并通过',
+        && checkOut.passed === false && loadState(dCheck).plan.status === 'approved'
+        && loadState(dCheck).plan.needsCheckRetry === true,
+        'PF-07：终检失败直接弹原生卡，选择重跑后不自动检查、先交回 AI 修复',
         JSON.stringify({ prompts: checkPrompts, status: loadState(dCheck).plan.status, passed: checkOut.passed }));
+      fs.writeFileSync(path.join(dCheck, 'gate.txt'), 'READY');
+      const checkAgain = await hostCheck.tool.execute({ action: 'check', root: dCheck }, { agent: { id: 'session-check' } });
+      ok(checkPrompts === 1 && checkAgain.passed === true && loadState(dCheck).plan.status === 'awaiting-acceptance',
+        'PF-07：AI 修复后再次 check 才通过并进入待验收',
+        JSON.stringify({ prompts: checkPrompts, status: loadState(dCheck).plan.status, passed: checkAgain.passed }));
+
+      /* AI 想用聊天“汇报卡片”时，turn-stopping 必须由插件兜底弹原生卡。 */
+      const dAuto = tmp('native-turn-stopping-card');
+      let autoStop = null;
+      let autoTool = null;
+      let autoAsk = 0;
+      let autoWakes = 0;
+      const autoMod = await import(pathToFileURL(path.join(ROOT, 'index.js')).href);
+      autoMod.apply({
+        tools: { register: (t) => { autoTool = t; return () => {}; }, guard: () => () => {} },
+        effect: (fn) => fn(),
+        get: (key) => (key === 'userQuestions' ? {
+          ask: async (request) => {
+            autoAsk += 1;
+            return { answers: [{ id: request.questions[0].id, selected: ['批准开始'] }] };
+          },
+        } : undefined),
+        on: (event, handler) => { if (event === 'agent/turn-stopping') autoStop = handler; },
+      });
+      await autoTool.execute({ action: 'plan', goal: '汇报兜底卡片', root: dAuto, steps: [{ title: '一步', files: ['a.txt'] }], ...GATE('一步 | a.txt | 写 | 文件存在') }, { agent: { id: 'session-auto-card' } });
+      ok(loadState(dAuto).plan.status === 'awaiting-approval', 'PF-07：兜底测试的待批准前提成立');
+      await autoStop({ agent: { id: 'session-auto-card', status: 'idle', followup: async () => { autoWakes += 1; } } });
+      ok(autoAsk === 1 && autoWakes === 1 && loadState(dAuto).plan.status === 'approved',
+        'PF-07：AI 只汇报不调用工具时，turn-stopping 自动弹原生批准卡并唤醒继续',
+        JSON.stringify({ ask: autoAsk, wakes: autoWakes, status: loadState(dAuto).plan.status }));
     }
 
     /* R1（P0-1）：plan_id 必须真的生效，跨计划调用必须报错，不能静默改活动计划。 */

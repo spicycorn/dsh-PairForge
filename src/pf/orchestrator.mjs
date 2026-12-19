@@ -992,6 +992,7 @@ function completePlan(root, state, plan) {
   }
   plan.status = 'awaiting-acceptance';
   plan.checksPassed = checks.length ? true : null;
+  delete plan.needsCheckRetry;
   plan.completedAt = plan.completedAt || new Date().toISOString();
   state.reason = '';
   pushHistory(state, 'AwaitAcceptance', checks.length
@@ -1082,6 +1083,7 @@ export function checkPlan(root, opts = {}) {
   const hardFailed = results.filter((r) => !r.passed && !r.inconclusive);
   const inconclusiveCount = results.filter((r) => r.inconclusive).length;
   plan.checksPassed = checks.length ? hardFailed.length === 0 : null;
+  if (plan.checksPassed) delete plan.needsCheckRetry;
   plan.checksInconclusive = inconclusiveCount;
   plan.lastCheckedAt = new Date().toISOString();
   plan.checkStage = 'final';
@@ -2099,11 +2101,16 @@ function applyEffect(root, state, target, key, actor = 'human') {
       }
       break;
     case 'checks:retry':
-      if (state.plan) state.plan.status = 'approved';
+      if (state.plan) {
+        state.plan.status = 'approved';
+        state.plan.needsCheckRetry = true;
+        state.reason = '';
+      }
       break;
     case 'checks:accept-as-is':
       if (state.plan) {
         state.plan.checksOverridden = true;
+        delete state.plan.needsCheckRetry;
         state.plan.checkOverrideNote = `${by === 'human' ? '用户' : 'AI'}选择接受未通过的验收检查`;
         state.plan.status = 'awaiting-acceptance';
         state.plan.completedAt = state.plan.completedAt || new Date().toISOString();
