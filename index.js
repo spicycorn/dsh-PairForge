@@ -136,16 +136,37 @@ const textBlock = (text) => [{ type: 'text', text }];
 
 /** 待办的用户动作：在下一次工具调用结果里带给 AI，然后清掉（避免轮末又重复一条）。 */
 let pendingNotice = '';
+let pendingNoticeAck = null;
+function userActionKey(entry) {
+  return JSON.stringify([entry && entry.at, entry && entry.action, entry && entry.id, entry && entry.note]);
+}
 function flushUserActions(root) {
+  pendingNoticeAck = null;
   try {
     const state = loadState(root);
     const pending = (state.userActions || []).filter((a) => a.delivered !== true);
     if (!pending.length) return '';
-    for (const a of pending) a.delivered = true;
-    saveState(root, state);
+    /* 先只收集本次要送达的动作，真正产出工具结果时才标记 delivered（见 ackUserActions）。
+     * 这样动作执行途中抛错不会把还没送达的用户动作吃掉（issue 8）。 */
+    pendingNoticeAck = { root, keys: new Set(pending.map(userActionKey)) };
     const bits = pending.map((a) => `${a.action}${a.id ? ` ${a.id}` : ''}（${userNoteText(a.note)}）`).join('、');
     return `用户动作（刚刚处理，别忽略）：${bits}\n请立刻按它继续，不要等用户再发消息。`;
   } catch { return ''; }
+}
+
+/** 只有结果真正要交回宿主时才把本次已写入回执的用户动作标成 delivered。 */
+function ackUserActions() {
+  const ack = pendingNoticeAck;
+  pendingNoticeAck = null;
+  if (!ack) return;
+  try {
+    const state = loadState(ack.root);
+    let changed = false;
+    for (const a of state.userActions || []) {
+      if (a && a.delivered !== true && ack.keys.has(userActionKey(a))) { a.delivered = true; changed = true; }
+    }
+    if (changed) saveState(ack.root, state);
+  } catch { /* 确认送达失败不阻塞回执 */ }
 }
 
 /**
@@ -232,6 +253,7 @@ function result(text, extra = {}) {
   if (versionWarn && !/加载后 package\.json|版本对不上/.test(body)) body = `${versionWarn}\n${body}`;
   value.text = pendingNotice ? `${pendingNotice}\n${body}` : body;
   pendingNotice = '';
+  ackUserActions();
   return value;
 }
 
@@ -253,6 +275,28 @@ function approvalIntentFromText(text) {
   return false;
 }
 
+/** DSH 客户端会从单选答案里去掉推荐后缀（(Recommended)：/（推荐）），匹配时两边都认。 */
+function stripRecommendedSuffix(label) {
+  return String(label || '').replace(/\s*(?:\((?:recommended|推荐)\)|（(?:recommended|推荐)）)\s*$/i, '');
+}
+
+function selectedOptionLabels(options, selectedLabels) {
+  const selected = new Set((selectedLabels || []).map(String));
+  return (options || []).filter((option) => {
+    const label = String(option && option.label || '');
+    return selected.has(label) || selected.has(stripRecommendedSuffix(label)) || selected.has(String(option && option.key || ''));
+  });
+}
+
+function answerHasLabel(answer, label) {
+  const selected = answer && Array.isArray(answer.selected) ? answer.selected.map(String) : [];
+  return selected.includes(String(label)) || selected.includes(stripRecommendedSuffix(label));
+}
+
+function noNativeAnswer(reason) {
+  return { selected: [], custom: '', __noAnswer: true, reason };
+}
+
 /** 让 DSH 原生提问卡问人；没有原生服务（CLI/测试）时返回 null，保留原来的待办语义。
  *  主问题之外固定加一题可选的“补充说明”（无选项，纯文本）：单选卡里输入文字会替换所选选项，
  *  分开一题才能同时保留“选了哪项”和“用户写的条件/备注”（PF-13）。 */
@@ -270,6 +314,9 @@ async function nativeAsk(exec, spec) {
   };
   const noteId = `${question.id}-note`;
   const questions = [question];
+  /* 注意：DSH 0.3 的 userQuestions 要求 approval intent 整个请求只能有一题；
+   * 这里为了保留备注固定追加“补充说明”题，所以调用方不再传 approval intent（否则会被宿主
+   * 以 BAD_INTENT 拒绝，run 看起来就像一直卡住）。 */
   if (spec.note !== false) {
     questions.push({
       id: noteId,
@@ -285,13 +332,20 @@ async function nativeAsk(exec, spec) {
     });
     const answers = result && Array.isArray(result.answers) ? result.answers : [];
     const main = answers.find((item) => item.id === question.id) || null;
-    if (!main) return null;
+    if (!main) return noNativeAnswer('cancelled');
     const noteAnswer = answers.find((item) => item.id === noteId) || null;
     const note = [main.custom, noteAnswer && noteAnswer.custom]
       .map((value) => String(value || '').trim()).filter(Boolean).join('\n');
-    return note ? { ...main, custom: note } : { ...main };
-  } catch {
-    return null;
+    const merged = note ? { ...main, custom: note } : { ...main };
+    const selected = Array.isArray(merged.selected) ? merged.selected : [];
+    if (!selected.length && !String(merged.custom || '').trim()) return { ...merged, __noAnswer: true, reason: 'skipped' };
+    return merged;
+  } catch (error) {
+    const code = error && error.code;
+    /* 用户主动关闭/取消卡片时保持原来的“待人工处理”语义；BAD_INTENT 等配置错误必须暴露，
+     * 不能静默返回 null 让 run 干等一张不会出现的卡。 */
+    if (code === 'ASK_CANCELLED' || code === 'ASK_ABORTED' || code === 'ASK_TIMED_OUT') return noNativeAnswer(code);
+    throw error;
   }
 }
 
@@ -302,8 +356,7 @@ async function nativeAsk(exec, spec) {
 function applyNativeDecision(root, decision, answer) {
   const options = decision.options || [];
   const selected = answer && Array.isArray(answer.selected) ? answer.selected.map(String) : [];
-  let picked = options.filter((option) => selected.includes(String(option.label)));
-  if (!picked.length) picked = options.filter((option) => selected.includes(String(option.key)));
+  const picked = selectedOptionLabels(options, selected);
   const note = String(answer && answer.custom || '').trim();
   if (picked.length) {
     const choice = picked.length > 1 ? picked.map((option) => option.key) : picked[0].key;
@@ -316,7 +369,7 @@ function applyNativeDecision(root, decision, answer) {
     recordNativeUserAction(root, 'decide', { id: decision.id, note });
     return { done, picked: [], note, customOnly: true };
   }
-  return { done: null, picked: [], note, customOnly: false };
+  return { done: null, picked: [], note, customOnly: false, needsSelection: true };
 }
 
 /** 计划批准走 DSH 原生审批卡；返回 null 表示原生服务不可用/用户跳过。 */
@@ -330,17 +383,16 @@ async function nativePlanApproval(exec, root, plan) {
     question: `是否批准计划 ${plan.id} 并开始执行？`,
     detail: '详情见 PairForge 面板的「计划」页。',
     options: [approveLabel, rejectLabel],
-    intent: { kind: 'approval', approve: approveLabel, reject: rejectLabel },
   });
   if (!answer) return null;
-  const selected = Array.isArray(answer.selected) ? answer.selected : [];
+  if (answer.__noAnswer) return { approved: false, rejected: false, cancelled: true, reason: answer.reason || 'cancelled' };
   const custom = String(answer.custom || '').trim();
   let choice = '';
-  if (selected.includes(approveLabel)) choice = 'approve';
-  else if (selected.includes(rejectLabel)) choice = 'reject';
+  if (answerHasLabel(answer, approveLabel)) choice = 'approve';
+  else if (answerHasLabel(answer, rejectLabel)) choice = 'reject';
   else if (custom) choice = approvalIntentFromText(custom) ? 'approve' : 'reject';
   if (!choice) return null;
-  const note = custom || (choice === 'approve' ? '用户在 DSH 审批卡批准' : '用户在 DSH 审批卡退回');
+  const note = custom || '（无备注）';
   if (choice === 'approve') {
     try { approvePlan(root, { actor: 'human', note }); } catch (error) { return { approved: false, rejected: false, error: String((error && error.message) || error) }; }
     recordNativeUserAction(root, 'approve', { planId: plan.id, note: custom });
@@ -365,17 +417,16 @@ async function nativeAcceptanceGate(exec, root, plan) {
     question: `计划 ${plan.id} 已完成，是否验收通过？`,
     detail: '详情见 PairForge 面板的「计划」和「地图」页。',
     options: [acceptLabel, returnLabel],
-    intent: { kind: 'approval', approve: acceptLabel, reject: returnLabel },
   });
   if (!answer) return null;
-  const selected = Array.isArray(answer.selected) ? answer.selected : [];
+  if (answer.__noAnswer) return { accepted: false, rejected: false, cancelled: true, reason: answer.reason || 'cancelled' };
   const custom = String(answer.custom || '').trim();
   let choice = '';
-  if (selected.includes(acceptLabel)) choice = 'accept';
-  else if (selected.includes(returnLabel)) choice = 'reject';
+  if (answerHasLabel(answer, acceptLabel)) choice = 'accept';
+  else if (answerHasLabel(answer, returnLabel)) choice = 'reject';
   else if (custom) choice = approvalIntentFromText(custom) ? 'accept' : 'reject';
   if (!choice) return null;
-  const note = custom || (choice === 'accept' ? '用户在 DSH 审批卡验收通过' : '用户在 DSH 审批卡退回');
+  const note = custom || '（无备注）';
   if (choice === 'accept') {
     try { acceptPlan(root, note, { actor: 'human' }); }
     catch (error) { return { accepted: false, rejected: false, error: String((error && error.message) || error) }; }
@@ -2180,12 +2231,18 @@ export function apply(ctx) {
             });
             if (!answer) return true;
             const applied = applyNativeDecision(root, pending, answer);
-            if (!applied.done) return true;
+            if (!applied.done) {
+              const why = answer.__noAnswer
+                ? (answer.reason === 'skipped' ? '用户没有选择任何选项' : '用户关闭或取消了卡片')
+                : (applied.note ? `用户只填写了备注：${applied.note}` : '用户没有选择任何选项');
+              await wakeAgent(agent, `【PairForge】决策 ${pending.id} 仍未处理（${why}）；请重新用 ask 或 DSH 卡片让用户明确选择。`);
+              return true;
+            }
             const keys = applied.picked.map((option) => option.key);
             const pickedText = applied.picked.length
               ? applied.picked.map((option) => option.label).join('、')
               : `自定义回答：${applied.note}`;
-            const noteText = applied.picked.length ? userNoteText(applied.note) : '（已作为回答）';
+            const noteText = applied.picked.length ? userNoteText(applied.note) : '已作为回答';
             if (pending.kind === 'checks' && keys.includes('retry')) {
               await wakeAgent(agent, `【PairForge】用户选择「修好后重跑检查」（备注：${noteText}）：先查清原因并修复，修复后再调用 check；不要未修复就直接重跑，也不要只汇报后停手。`);
             } else if (pending.kind === 'checks' && keys.includes('accept-as-is')) {
@@ -2198,6 +2255,15 @@ export function apply(ctx) {
           if (plan.status === 'awaiting-approval') {
             const result = await nativePlanApproval(exec, root, plan);
             if (!result) return true;
+            if (result.error) {
+              audit(root, { action: 'native.card.failed', plan: plan.id, stage: 'approval', error: result.error });
+              await wakeAgent(agent, `【PairForge】审批卡写回失败：${result.error}；计划 ${plan.id} 仍未批准，请重试。`);
+              return true;
+            }
+            if (result.cancelled) {
+              audit(root, { action: 'native.card.cancelled', plan: plan.id, stage: 'approval', reason: result.reason || 'cancelled' });
+              return true;
+            }
             if (result.approved) await wakeAgent(agent, `【PairForge】计划 ${plan.id} 已在 DSH 原生审批卡批准（备注：${userNoteText(result.note)}）；立即继续执行。`);
             else if (result.rejected) await wakeAgent(agent, `【PairForge】计划 ${plan.id} 已在 DSH 原生审批卡退回（备注：${userNoteText(result.note)}）；按意见修改后重新 plan/run。`);
             return true;
@@ -2205,11 +2271,26 @@ export function apply(ctx) {
           if (plan.status === 'awaiting-acceptance') {
             const result = await nativeAcceptanceGate(exec, root, plan);
             if (!result) return true;
+            if (result.error) {
+              audit(root, { action: 'native.card.failed', plan: plan.id, stage: 'acceptance', error: result.error });
+              await wakeAgent(agent, `【PairForge】验收卡写回失败：${result.error}；计划 ${plan.id} 仍待验收，请重试。`);
+              return true;
+            }
+            if (result.cancelled) {
+              audit(root, { action: 'native.card.cancelled', plan: plan.id, stage: 'acceptance', reason: result.reason || 'cancelled' });
+              return true;
+            }
             if (result.accepted) await wakeAgent(agent, `【PairForge】计划 ${plan.id} 已在 DSH 原生验收审批卡验收（备注：${userNoteText(result.note)}）；按流程更新项目图谱。`);
             else if (result.rejected) await wakeAgent(agent, `【PairForge】计划 ${plan.id} 已在 DSH 原生验收审批卡退回（备注：${userNoteText(result.note)}）；按意见修改后重新 plan/run。`);
             return true;
           }
-        } catch { /* 原生卡失败不阻塞收尾；保留原来的续跑判定 */ }
+        } catch (error) {
+          /* 原生卡失败不能静默吞掉：记审计并告知 AI，否则用户会看到“没有卡片也没有任何反应”。 */
+          try {
+            audit(root, { action: 'native.card.failed', plan: plan.id, error: String((error && error.message) || error) });
+            await wakeAgent(agent, `【PairForge】原生卡发起失败：${String((error && error.message) || error)}；未生成卡片，请检查后重试或让用户用 CLI 处理。`);
+          } catch { /* 通知失败不阻塞收尾 */ }
+        }
         return false;
       };
       ctx.on('agent/turn-stopping', async (payload) => {
@@ -2418,14 +2499,19 @@ export function apply(ctx) {
           description: 'plan：计划表（**必填，缺一不许提交**）。内联文本或项目内文件路径；每行「步骤 | 文件 | 改动内容 | 验收」，四列都不能空，缺哪列就报第几行。也可以写在 plan_md 的 TABLE: 行里。',
         },
         self_check: {
-          type: 'object',
-          properties: {
-            boundary: { type: 'string', description: '边界：改哪些文件、哪些绝不动' },
-            failure: { type: 'string', description: '失败模式：最可能怎么坏' },
-            counter: { type: 'string', description: '反例：怎么证明判据能变红' },
-            acceptance: { type: 'string', description: '验收方式：人怎么一眼判断对错' },
-          },
-          additionalProperties: true,
+          oneOf: [
+            {
+              type: 'object',
+              properties: {
+                boundary: { type: 'string', description: '边界：改哪些文件、哪些绝不动' },
+                failure: { type: 'string', description: '失败模式：最可能怎么坏' },
+                counter: { type: 'string', description: '反例：怎么证明判据能变红' },
+                acceptance: { type: 'string', description: '验收方式：人怎么一眼判断对错' },
+              },
+              additionalProperties: true,
+            },
+            { type: 'string', description: '四项自检的合法 JSON 字符串（正文里的 ASCII 双引号要转义，或用「」等全角引号）' },
+          ],
           description: 'plan：提交前四项自检（**必填**）。优先直接传对象；若传字符串必须是合法 JSON（正文里的 ASCII 双引号要转义成 \\"，或改用「」等全角引号），否则会明确报“不是合法 JSON”。每项至少 8 个字并写清具体对象；"已自检/无/正常"这类空话会被逐项拒绝。',
         },
         checks: {
@@ -2694,15 +2780,15 @@ export function apply(ctx) {
               detail: gateDecision.reason || undefined,
               options: (gateDecision.options || []).map((option) => option.label),
             });
-            const picked = gateAnswer && (gateDecision.options || []).find((option) => (gateAnswer.selected || []).includes(option.label));
-            if (!picked) {
-              return result(`暂停：命中用户约束，待用户决定（决策 ${gateDecision.id}）。请在 DSH 原生提问卡或 CLI 决定后再 run。`, {
+            const appliedGate = gateAnswer ? applyNativeDecision(root, gateDecision, gateAnswer) : null;
+            if (!appliedGate || !appliedGate.done) {
+              const gateWhy = appliedGate && appliedGate.note
+                ? `；已收到备注：${appliedGate.note}（未选择选项，尚未生效）`
+                : (gateAnswer && gateAnswer.__noAnswer ? `；用户${gateAnswer.reason === 'skipped' ? '跳过' : '取消/关闭'}了卡片` : '');
+              return result(`暂停：命中用户约束，待用户决定（决策 ${gateDecision.id}）${gateWhy}。请在 DSH 原生提问卡或 CLI 决定后再 run。`, {
                 decision: gateDecision, paused: true, reason: 'directive', root,
               });
             }
-            const gateNote = String(gateAnswer.custom || '').trim();
-            decide(root, gateDecision.id, picked.key, { actor: 'human', note: gateNote });
-            recordNativeUserAction(root, 'decide', { id: gateDecision.id, note: gateNote });
           }
           const stopBefore = args.stop_before === undefined
             ? []
@@ -2741,6 +2827,11 @@ export function apply(ctx) {
               /* 原生审批已通过，继续往下执行。 */
             } else if (nativeApproval && nativeApproval.rejected) {
               return result(`计划已被你在 DSH 审批卡退回，未执行（备注：${userNoteText(nativeApproval.note)}）。请按退回意见修改后重新 plan，再 run；不要停在这里。`, { paused: true, phase: loadState(root).phase, reason: 'rejected', plan: loadState(root).plan, root });
+            } else if (nativeApproval && nativeApproval.error) {
+              return result(`审批卡已选择，但写回失败：${nativeApproval.error}；计划仍未批准。请检查后重试或让用户用 CLI 处理。`, { paused: true, phase: loadState(root).phase, reason: 'approval-wait', plan: loadState(root).plan, root });
+            } else if (nativeApproval && nativeApproval.cancelled) {
+              const why = nativeApproval.reason === 'skipped' ? '用户跳过了卡片' : '用户关闭或取消了卡片';
+              return result(`计划 ${firstState.plan.id} 仍未批准：${why}。请在 DSH 审批卡或 CLI 处理后重新 run，不要停在这里。`, { paused: true, phase: loadState(root).phase, reason: 'approval-wait', plan: loadState(root).plan, root });
             } else {
               const waitSession = agentIdOf(exec);
               if (waitSession) waitingSessions.add(waitSession);
@@ -2776,15 +2867,20 @@ export function apply(ctx) {
                 question: `计划 ${before.plan.id} 已完成，是否验收通过？`,
                 detail: '详情见 PairForge 面板的「计划」和「地图」页。',
                 options: [acceptLabel, returnLabel],
-                intent: { kind: 'approval', approve: acceptLabel, reject: returnLabel },
               });
-              const selected = nativeAnswer && Array.isArray(nativeAnswer.selected) ? nativeAnswer.selected : [];
+              if (nativeAnswer && nativeAnswer.__noAnswer) {
+                recordRunOutcome(root, 'ok', '');
+                const why = nativeAnswer.reason === 'skipped' ? '跳过' : '关闭/取消';
+                return result(`用户${why}了验收卡，未给出选择；计划 ${before.plan.id} 仍待验收。`, {
+                  paused: true, phase: before.phase, reason: 'approval-wait', question: q, plan: loadState(root).plan, root,
+                });
+              }
               const acceptCustom = String(nativeAnswer && nativeAnswer.custom || '').trim();
-              const acceptChoice = selected.includes(acceptLabel) ? 'accept'
-                : (selected.includes(returnLabel) ? 'reject'
+              const acceptChoice = answerHasLabel(nativeAnswer, acceptLabel) ? 'accept'
+                : (answerHasLabel(nativeAnswer, returnLabel) ? 'reject'
                   : (acceptCustom ? (approvalIntentFromText(acceptCustom) ? 'accept' : 'reject') : ''));
               if (acceptChoice === 'accept') {
-                const note = acceptCustom || '用户在 DSH 审批卡验收通过';
+                const note = acceptCustom || '（无备注）';
                 try {
                   const accepted = acceptPlan(root, note, { actor: 'human' });
                   recordNativeUserAction(root, 'accept', { planId: before.plan.id, note: acceptCustom });
@@ -2795,7 +2891,7 @@ export function apply(ctx) {
                 }
               }
               if (acceptChoice === 'reject') {
-                const note = acceptCustom || '用户在 DSH 审批卡退回';
+                const note = acceptCustom || '（无备注）';
                 try {
                   rejectPlan(root, note, { actor: 'human' });
                   recordNativeUserAction(root, 'reject', { planId: before.plan.id, note: acceptCustom });
@@ -2852,13 +2948,18 @@ export function apply(ctx) {
                     paused: true, phase: now.phase, reason: 'check-retry', plan: now.plan, root,
                   });
                 }
-                if (nativeDecision.kind === 'checks' && pickedKeys.includes('accept-as-is')) {
-                  const now = loadState(root);
-                  return result(`用户已选择接受现状（备注：${userNoteText(appliedRun.note)}），计划进入待验收：**下一步立即调用 accept 发起 DSH 原生验收审批卡**。`, {
-                    paused: false, phase: now.phase, reason: '', plan: now.plan, root,
-                  });
-                }
                 continue;
+              }
+              if (answer) {
+                const now = loadState(root);
+                const why = appliedRun && appliedRun.note
+                  ? `只填写了备注：${appliedRun.note}（未选择选项）`
+                  : (answer.__noAnswer
+                    ? `用户${answer.reason === 'skipped' ? '跳过' : '关闭/取消'}了卡片`
+                    : '没有选择选项');
+                return result([`决策 ${nativeDecision.id} 仍未选择（${why}）；请重新用 ask 或 DSH 卡片让用户明确选择。`, questionText(questionForState(root))].filter(Boolean).join('\n'), {
+                  paused: true, phase: now.phase, reason: 'decision', plan: now.plan, root,
+                });
               }
             }
             const waitSession = agentIdOf(exec);
@@ -2932,7 +3033,15 @@ export function apply(ctx) {
               if (!answer) break;
               const appliedCheck = applyNativeDecision(root, pendingCheck, answer);
               const picked = appliedCheck.picked[0];
-              if (!picked) break;
+              if (!picked) {
+                const st = loadState(root);
+                const why = answer.__noAnswer
+                  ? `用户${answer.reason === 'skipped' ? '跳过' : '关闭/取消'}了卡片`
+                  : (appliedCheck.note ? `只填写了备注：${appliedCheck.note}（未选择选项）` : '没有选择选项');
+                return result([`决策 ${pendingCheck.id} 仍未选择（${why}）；请重新用 ask 或 DSH 卡片让用户明确选择。`, questionText(questionForState(root))].filter(Boolean).join('\n'), {
+                  passed: false, phase: st.phase, reason: 'decision', plan: st.plan, checks: out.results, root,
+                });
+              }
               const checkNote = userNoteText(appliedCheck.note);
               if (picked.key === 'retry') {
                 const st = loadState(root);
@@ -3009,23 +3118,21 @@ export function apply(ctx) {
             question: `计划 ${before.plan.id} 已完成，是否验收通过？`,
             detail: '详情见 PairForge 面板的「计划」和「地图」页。',
             options: [acceptLabel, returnLabel],
-            intent: { kind: 'approval', approve: acceptLabel, reject: returnLabel },
           });
-          if (!answer) {
-            throw new Error('「accept」是用户专属动作：验收需要用户在 DSH 原生审批卡确认（或由用户自己用 pf accept）。AI 不能静默代验收。');
+          if (!answer || answer.__noAnswer) {
+            throw new Error('「accept」是用户专属动作：验收需要用户在 DSH 原生审批卡确认（或由用户自己用 pf accept）。AI 不能静默代验收；本次卡片没有给出明确选择。');
           }
-          const selected = Array.isArray(answer.selected) ? answer.selected : [];
           const note = String(answer.custom || '').trim();
-          const choice = selected.includes(acceptLabel) ? 'accept'
-            : (selected.includes(returnLabel) ? 'reject'
+          const choice = answerHasLabel(answer, acceptLabel) ? 'accept'
+            : (answerHasLabel(answer, returnLabel) ? 'reject'
               : (note ? (approvalIntentFromText(note) ? 'accept' : 'reject') : ''));
           if (choice === 'accept') {
-            const accepted = acceptPlan(root, note || '用户在 DSH 审批卡验收通过', { actor: 'human', planId: before.plan.id });
+            const accepted = acceptPlan(root, note || '（无备注）', { actor: 'human', planId: before.plan.id });
             recordNativeUserAction(root, 'accept', { planId: before.plan.id, note });
             return result(`✔ 计划 ${accepted.id} 已在 DSH 审批卡验收通过（备注：${userNoteText(note)}）。`, { plan: accepted, root, question: questionForState(root) });
           }
           if (choice === 'reject') {
-            rejectPlan(root, note || '用户在 DSH 审批卡退回', { actor: 'human', planId: before.plan.id });
+            rejectPlan(root, note || '（无备注）', { actor: 'human', planId: before.plan.id });
             recordNativeUserAction(root, 'reject', { planId: before.plan.id, note });
             return result(`计划 ${before.plan.id} 已在 DSH 审批卡退回修改（备注：${userNoteText(note)}）。`, { plan: loadState(root).plan, root, question: questionForState(root) });
           }
@@ -3078,6 +3185,12 @@ export function apply(ctx) {
                   : `自定义回答：${applied.note}`;
                 const noteText = applied.picked.length ? `（备注：${userNoteText(applied.note)}）` : '（已作为回答）';
                 return result(`✔ 决策 ${decision.id} 已在 DSH 原生提问中回答：${pickedText}${noteText}`, { decision: applied.done, question: questionForState(root), root });
+              }
+              if (answer.__noAnswer) {
+                const why = answer.reason === 'skipped' ? '跳过' : '关闭/取消';
+                return result([`用户${why}了提问卡，未作答；决策 ${decision.id} 仍待处理，请重新用 ask 或在 DSH 卡片回答。`, questionText(q)].filter(Boolean).join('\n'), {
+                  decision, question: q, root,
+                });
               }
             }
           }

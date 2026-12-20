@@ -1432,10 +1432,10 @@ function sharesFiles(a, b) {
   return (b || []).some((p) => left.has(normFile(p)));
 }
 
-/** 用户动作备注的统一展示：没有就明写（无备注），超长截断并标明，绝不让 AI 猜。 */
+/** 用户动作备注的统一展示：没有就明写“无备注”（调用处再包括号），超长截断并标明，绝不让 AI 猜。 */
 export function userNoteText(note, max = 200) {
   const text = String(note ?? '').trim();
-  if (!text) return '（无备注）';
+  if (!text) return '无备注';
   return text.length > max ? `${text.slice(0, max)}…（已截断）` : text;
 }
 
@@ -1524,10 +1524,18 @@ export function reopenTask(root, taskId, note = '', opts = {}) {
   if (!task.done && !task.skipped) throw new Error(`${task.id} 还没有收口，不需要重开`);
   const cascadeSteps = Array.isArray(opts.cascadeSteps) ? opts.cascadeSteps : null;
   if (cascadeSteps && cascadeSteps.length) {
-    const missing = cascadeSteps
-      .map((id) => String(id || '').trim().toUpperCase())
-      .filter((id) => id && id !== task.id && !(plan.tasks || []).some((t) => t.id === id));
-    if (missing.length) throw new Error(`cascade_steps 里有不存在的步骤：${missing.join('、')}（可用 ${plan.tasks.map((t) => t.id).join('、')}）`);
+    const problems = [];
+    for (const rawId of cascadeSteps) {
+      const id = String(rawId || '').trim().toUpperCase();
+      if (!id || id === task.id) continue;
+      const other = (plan.tasks || []).find((t) => t.id === id);
+      if (!other) { problems.push(`不存在 ${id}`); continue; }
+      if (other.superseded) { problems.push(`${id} 已作废`); continue; }
+      if (!other.done && !other.skipped) { problems.push(`${id} 还没有收口`); continue; }
+    }
+    if (problems.length) {
+      throw new Error(`cascade_steps 不合格：${problems.join('；')}（只能显式指定存在、未作废且已收口的步骤；可用 ${plan.tasks.map((t) => t.id).join('、')}）`);
+    }
   }
   const phaseBefore = state.phase;
   const reasonBefore = state.reason;
@@ -2229,7 +2237,8 @@ export function decide(root, id, choice, opts = {}) {
   const options = target.options || [];
   const note = String(opts.note || '').slice(0, 2000);
   const rawChoices = Array.isArray(choice) ? choice : [choice];
-  const emptyChoice = rawChoices.length === 1 && (rawChoices[0] === null || rawChoices[0] === undefined || rawChoices[0] === '');
+  const validChoices = rawChoices.filter((item) => item !== null && item !== undefined && item !== '');
+  const emptyChoice = validChoices.length === 0;
   /* ask 的卡片允许只填文字不点选项：记成自定义回答，不能吞掉用户的原话。 */
   if (emptyChoice) {
     if (target.kind !== 'ask' || !note.trim()) {
@@ -2249,11 +2258,11 @@ export function decide(root, id, choice, opts = {}) {
     });
     return target;
   }
-  const idxs = rawChoices.map((item) => resolveChoice(item, options));
+  const idxs = validChoices.map((item) => resolveChoice(item, options));
   const bad = idxs.findIndex((idx) => idx < 0);
   if (bad >= 0) {
     const list = options.map((o, i) => `${letter(i)}. ${o.label}`).join(' / ');
-    throw new Error(`无法识别选项 ${JSON.stringify(rawChoices[bad])}：必须明确给一个（${list}）；用字母、序号、选项 key 或完整标签`);
+    throw new Error(`无法识别选项 ${JSON.stringify(validChoices[bad])}：必须明确给一个（${list}）；用字母、序号、选项 key 或完整标签`);
   }
   if (idxs.length > 1 && target.kind !== 'ask') throw new Error('这个决策只能选一个选项');
   const picked = idxs.map((idx) => options[idx]);

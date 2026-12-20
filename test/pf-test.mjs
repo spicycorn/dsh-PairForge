@@ -5682,6 +5682,261 @@ function assertToolDefinition(def) {
       const ambiguousOut = await hostAmbiguous.tool.execute({ action: 'run', root: dAmbiguous, max_steps: 0 }, { agent: { id: 'session-pf14-ambig' } });
       ok(/退回/.test(String(ambiguousOut.text)) && /我再看看/.test(String(ambiguousOut.text)),
         'PF-14：只填不明确文字按退回并带备注', String(ambiguousOut.text));
+      /* DSH 0.3 的 approval intent 要求整个请求只能有一题；带“补充说明”题时必须用普通卡，
+       * 否则宿主 BAD_INTENT 拒绝，run 会静默等待一张不会出现的卡。 */
+      const strictAsk = async (request, approveLabel) => {
+        for (const question of request.questions) {
+          if (question.intent && question.intent.kind === 'approval') {
+            if (request.questions.length !== 1) {
+              const error = new Error('approval presentation requires one question');
+              error.code = 'BAD_INTENT';
+              throw error;
+            }
+          }
+        }
+        const main = request.questions[0];
+        return {
+          answers: [
+            { id: main.id, selected: [approveLabel] },
+            { id: `${main.id}-note`, selected: [], custom: '批准但先跑测试' },
+          ],
+        };
+      };
+      const dStrictApprove = tmp('pf13-strict-approval');
+      createPlan(dStrictApprove, '严格校验收到的批准卡', { steps: [{ title: '一步', files: ['strict.txt'] }] });
+      let strictApprovalRequest = null;
+      const hostStrictApprove = await loadPfHost({
+        ask: async (request) => {
+          strictApprovalRequest = request;
+          return strictAsk(request, '批准开始');
+        },
+      });
+      const strictApprovedOut = await hostStrictApprove.tool.execute({ action: 'run', root: dStrictApprove, max_steps: 0 }, { agent: { id: 'session-pf13-strict-approve' } });
+      ok(strictApprovalRequest && strictApprovalRequest.questions.length === 2
+        && strictApprovalRequest.questions[0].intent === undefined
+        && loadState(dStrictApprove).plan && loadState(dStrictApprove).plan.status === 'approved',
+        'PF-13：批准卡带补充说明时不触发 approval intent 的单题限制', JSON.stringify({
+          questions: strictApprovalRequest && strictApprovalRequest.questions.length,
+          intent: strictApprovalRequest && strictApprovalRequest.questions[0].intent,
+          status: loadState(dStrictApprove).plan && loadState(dStrictApprove).plan.status,
+          text: String(strictApprovedOut.text).slice(0, 80),
+        }));
+      const dStrictAccept = tmp('pf13-strict-accept');
+      createPlan(dStrictAccept, '严格校验收到的验收卡', {
+        steps: [{ title: '写文件', tool: 'repo.write_file', files: ['strict-accept.txt'], args: { content: 'ok' } }],
+      });
+      approvePlan(dStrictAccept);
+      runPlan(dStrictAccept);
+      let strictAcceptRequest = null;
+      const hostStrictAccept = await loadPfHost({
+        ask: async (request) => {
+          strictAcceptRequest = request;
+          return strictAsk(request, '验收通过');
+        },
+      });
+      const strictAcceptedOut = await hostStrictAccept.tool.execute({ action: 'accept', root: dStrictAccept }, { agent: { id: 'session-pf13-strict-accept' } });
+      ok(strictAcceptRequest && strictAcceptRequest.questions.length === 2
+        && strictAcceptRequest.questions[0].intent === undefined
+        && loadState(dStrictAccept).plan && loadState(dStrictAccept).plan.status === 'accepted',
+        'PF-13：验收卡带补充说明时不触发 approval intent 的单题限制', JSON.stringify({
+          questions: strictAcceptRequest && strictAcceptRequest.questions.length,
+          intent: strictAcceptRequest && strictAcceptRequest.questions[0].intent,
+          status: loadState(dStrictAccept).plan && loadState(dStrictAccept).plan.status,
+          text: String(strictAcceptedOut.text).slice(0, 80),
+        }));
+    }
+  }
+
+  /* ---------- G2 组（9 条审计问题统一修复后的防回归门禁） ---------- */
+  {
+    const loadAuditHost = async (userQuestions) => {
+      const mod = await import(pathToFileURL(path.join(ROOT, 'index.js')).href);
+      let tool = null;
+      let onStop = null;
+      mod.apply({
+        tools: { register: (definition) => { tool = definition; return () => {}; }, guard: () => () => {} },
+        effect: (fn) => fn(),
+        get: (key) => (key === 'userQuestions' ? userQuestions : undefined),
+        on: (event, handler) => { if (event === 'agent/turn-stopping') onStop = handler; },
+      });
+      return { tool, onStop };
+    };
+    /* G2-1：非 ask 决策卡只填备注、不选选项时，不能吞备注或让 run 卡住。 */
+    {
+      const d = tmp('gate-note-only-check');
+      fs.writeFileSync(path.join(d, 'gate.txt'), 'WAIT');
+      createPlan(d, '终检失败备注', {
+        steps: [{ title: '人工确认', files: ['gate.txt'] }],
+        checks: [{ file: 'gate.txt', contains: 'READY' }],
+      });
+      approvePlan(d);
+      markTaskDone(d, 'S1', '完成', { actor: 'agent' });
+      const host = await loadAuditHost({
+        ask: async (request) => ({
+          answers: [
+            { id: request.questions[0].id, selected: [] },
+            { id: `${request.questions[0].id}-note`, selected: [], custom: '先修一下' },
+          ],
+        }),
+      });
+      const out = await host.tool.execute({ action: 'check', root: d }, { agent: { id: 'session-g2-note-only' } });
+      const dec = loadState(d).decisions.find((x) => !x.choice);
+      ok(dec && /仍未选择/.test(String(out.text)) && /先修一下/.test(String(out.text)) && /重新用 ask/.test(String(out.text)),
+        'G2-1：非 ask 决策只填备注不选选项时明确提示并保留备注', String(out.text).slice(0, 240));
+      const dRun = tmp('gate-note-only-run');
+      createPlan(dRun, '运行中决策备注', {
+        file: 'out.txt', content: 'x',
+        checks: [{ file: 'gate.txt', contains: 'READY' }],
+      });
+      approvePlan(dRun);
+      runPlan(dRun);
+      const hostRun = await loadAuditHost({
+        ask: async (request) => ({
+          answers: [
+            { id: request.questions[0].id, selected: [] },
+            { id: `${request.questions[0].id}-note`, selected: [], custom: '先修一下' },
+          ],
+        }),
+      });
+      const outRun = await hostRun.tool.execute({ action: 'run', root: dRun, max_steps: 0 }, { agent: { id: 'session-g2-note-run' } });
+      const decRun = loadState(dRun).decisions.find((x) => !x.choice);
+      ok(outRun.paused === true && decRun && /仍未选择/.test(String(outRun.text)) && /先修一下/.test(String(outRun.text)),
+        'G2-1：run 内决策只填备注不选选项时立即返回并保留备注', String(outRun.text).slice(0, 240));
+    }
+    /* G2-2：批准卡取消/跳过或写回失败时 run 不能空等；turn-stopping 的异常不能静默吞掉。 */
+    {
+      const dCancel = tmp('gate-run-cancel');
+      createPlan(dCancel, '取消审批', { steps: [{ title: '一步', files: ['a.txt'] }] });
+      const hostCancel = await loadAuditHost({ ask: async () => ({ answers: [] }) });
+      const outCancel = await hostCancel.tool.execute({ action: 'run', root: dCancel, max_steps: 0 }, { agent: { id: 'session-g2-cancel' } });
+      ok(outCancel.paused === true && /仍未批准/.test(String(outCancel.text)) && /关闭或取消/.test(String(outCancel.text)),
+        'G2-2：批准卡取消时 run 立即返回 paused，不空等', String(outCancel.text).slice(0, 180));
+      const dSkip = tmp('gate-run-skip');
+      createPlan(dSkip, '跳过审批', { steps: [{ title: '一步', files: ['a.txt'] }] });
+      const hostSkip = await loadAuditHost({
+        ask: async (request) => ({ answers: [{ id: request.questions[0].id, selected: [] }] }),
+      });
+      const outSkip = await hostSkip.tool.execute({ action: 'run', root: dSkip, max_steps: 0 }, { agent: { id: 'session-g2-skip' } });
+      ok(outSkip.paused === true && /仍未批准/.test(String(outSkip.text)) && /跳过/.test(String(outSkip.text)),
+        'G2-2：批准卡跳过时 run 立即返回 paused，不空等', String(outSkip.text).slice(0, 180));
+      const dErr = tmp('gate-native-error');
+      createPlan(dErr, '原生卡失败', { steps: [{ title: '一步', files: ['a.txt'] }] });
+      let wakeText = '';
+      const hostErr = await loadAuditHost({
+        ask: async () => {
+          const error = new Error('boom-native-card');
+          error.code = 'PROVIDER_ERROR';
+          throw error;
+        },
+      });
+      await hostErr.tool.execute({ action: 'status', root: dErr }, { agent: { id: 'session-g2-error' } });
+      await hostErr.onStop({ agent: { id: 'session-g2-error', status: 'idle', followup: async (message) => { wakeText = message.content[0].text; } } });
+      ok(/原生卡发起失败/.test(wakeText) && /boom-native-card/.test(wakeText),
+        'G2-2：turn-stopping 原生卡异常不再静默吞掉', wakeText.slice(0, 180));
+    }
+    /* G2-3：DSH 去掉推荐后缀后，ask 选项仍能命中。 */
+    {
+      const d = tmp('gate-recommended-suffix');
+      createPlan(d, '推荐后缀', { steps: [{ title: '一步', files: ['a.txt'] }] });
+      const host = await loadAuditHost({
+        ask: async (request) => ({ answers: [{ id: request.questions[0].id, selected: ['路线甲'] }] }),
+      });
+      const out = await host.tool.execute({
+        action: 'ask', root: d, message: '选路线', options: ['路线甲 (Recommended)', '路线乙'],
+      }, { agent: { id: 'session-g2-recommended' } });
+      const dec = loadState(d).decisions[0];
+      ok(dec && dec.choiceKey === 'opt1' && /路线甲/.test(String(out.text)),
+        'G2-3：DSH 去掉 (Recommended) 后缀后仍能命中 ask 选项', JSON.stringify(dec && { key: dec.choiceKey, text: String(out.text).slice(0, 100) }));
+    }
+    /* G2-4：run 里选“接受现状”后继续弹验收卡，保持原流程。 */
+    {
+      const d = tmp('gate-accept-as-is-flow');
+      createPlan(d, '接受现状流程', {
+        file: 'out.txt', content: 'x',
+        checks: [{ file: 'gate.txt', contains: 'READY' }],
+      });
+      approvePlan(d);
+      runPlan(d);
+      const calls = [];
+      const host = await loadAuditHost({
+        ask: async (request) => {
+          const main = request.questions[0];
+          calls.push(main.id);
+          const label = main.id === 'pairforge-run-decision' ? '接受现状（覆盖失败的检查）' : '验收通过';
+          return { answers: [{ id: main.id, selected: [label] }] };
+        },
+      });
+      const out = await host.tool.execute({ action: 'run', root: d, max_steps: 0 }, { agent: { id: 'session-g2-accept-as-is' } });
+      ok(calls.includes('pairforge-run-decision') && calls.includes('pairforge-acceptance')
+        && loadState(d).plan && loadState(d).plan.status === 'accepted'
+        && /验收通过/.test(String(out.text)),
+        'G2-4：run 选接受现状后继续走验收卡并完成验收', JSON.stringify({ calls, status: loadState(d).plan && loadState(d).plan.status, text: String(out.text).slice(0, 120) }));
+    }
+    /* G2-5：无备注不出现双重括号。 */
+    {
+      const d = tmp('gate-no-note-display');
+      createPlan(d, '无备注显示', { steps: [{ title: '一步', files: ['a.txt'] }] });
+      const st = loadState(d);
+      st.userActions = [{ action: 'reject', id: 'PLAN-X', note: '', at: new Date().toISOString(), delivered: true }];
+      saveState(d, st);
+      const line = (statusCard(d).text || '').split('\n').find((l) => l.includes('用户动作（最近）'));
+      ok(line && line.includes('（无备注）') && !line.includes('（（无备注））'),
+        'G2-5：无备注状态行是（无备注），不是双重括号', String(line));
+    }
+    /* G2-6：cascade_steps 指定未收口步骤必须报错，不能静默忽略。 */
+    {
+      const d = tmp('gate-cascade-nonclosed');
+      createPlan(d, '级联校验', { steps: [{ title: 'A', files: ['a.txt'] }, { title: 'B', files: ['b.txt'] }] });
+      approvePlan(d);
+      markTaskDone(d, 'S2', '完成', { actor: 'agent' });
+      let msg = '';
+      try { reopenTask(d, 'S2', '显式指定未收口步骤', { actor: 'agent', cascadeSteps: ['S1'] }); }
+      catch (error) { msg = String(error.message); }
+      ok(/还没有收口/.test(msg) && /cascade_steps/.test(msg),
+        'G2-6：cascade_steps 指定未收口步骤明确报错', msg.slice(0, 160));
+    }
+    /* G2-7：decide 空数组给出明确错误，不是裸 TypeError。 */
+    {
+      const d = tmp('gate-decide-empty');
+      createPlan(d, '空决策', { steps: [{ title: 'A', files: ['a.txt'] }] });
+      raiseDecision(d, { message: '选一个', options: ['甲', '乙'] });
+      let msg = '';
+      try { decide(d, 'D-1', []); } catch (error) { msg = String(error.message); }
+      ok(/决策必须明确给一个选项/.test(msg) && !/Cannot read properties/.test(msg),
+        'G2-7：decide 空数组报明确错误', msg.slice(0, 120));
+    }
+    /* G2-8：工具中途抛错不提前消费用户动作；成功结果产出后才标记送达。 */
+    {
+      const d = tmp('gate-useraction-ack');
+      createPlan(d, '动作送达', { steps: [{ title: '一步', files: ['a.txt'] }] });
+      const st = loadState(d);
+      st.userActions = [{ action: 'approve', id: 'PLAN-A', note: '先别动', at: new Date().toISOString(), delivered: false }];
+      saveState(d, st);
+      const host = await loadAuditHost(undefined);
+      let err = '';
+      try {
+        await host.tool.execute({ action: 'rework', root: d, task: 'S1', desc: 'x', note: 'y', plan_id: 'PLAN-NO' }, { agent: { id: 'session-g2-ack' } });
+      } catch (error) { err = String(error.message); }
+      ok(/planId 不匹配/.test(err), 'G2-8：plan_id 不匹配的调用确实报错', err.slice(0, 80));
+      ok(loadState(d).userActions.every((a) => a.delivered !== true),
+        'G2-8：动作抛错前不会把用户动作提前标成已送达', JSON.stringify(loadState(d).userActions));
+      const out = await host.tool.execute({ action: 'status', root: d }, { agent: { id: 'session-g2-ack' } });
+      ok(/用户动作（刚刚处理/.test(String(out.text)) && /先别动/.test(String(out.text)),
+        'G2-8：下一次成功工具结果仍送达未消费的用户动作', String(out.text).slice(0, 180));
+      ok(loadState(d).userActions.every((a) => a.delivered === true),
+        'G2-8：结果真正产出后才标记已送达', JSON.stringify(loadState(d).userActions));
+    }
+    /* G2-9：self_check 参数 schema 同时接受对象和合法 JSON 字符串。 */
+    {
+      const host = await loadAuditHost(undefined);
+      const schema = host.tool.parameters.properties.self_check;
+      ok(Array.isArray(schema.oneOf)
+        && schema.oneOf.some((item) => item.type === 'object')
+        && schema.oneOf.some((item) => item.type === 'string'),
+        'G2-9：self_check schema 同时接受对象与 JSON 字符串', JSON.stringify(schema).slice(0, 180));
+      let schemaErr = '';
+      try { assertSchemaSubset(schema); } catch (error) { schemaErr = String(error.message); }
+      ok(!schemaErr, 'G2-9：self_check oneOf schema 仍在 DSH 支持的子集内', schemaErr);
     }
   }
 

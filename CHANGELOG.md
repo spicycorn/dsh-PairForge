@@ -23,9 +23,16 @@
     - **PF-10**：`validateSelfCheck` 接受合法 JSON 字符串；解析失败明确报“不是合法 JSON（可能是 ASCII 双引号未转义）”，与“缺四项”分开；`plan_file` 里的 `self_check` 也会被读取。
     - **PF-11**：`reopen` 默认只连带退灰排在被重开步骤**之后**的同文件步骤，前面的已完成步骤保留；新增 `cascade_steps` 可显式指定要一起退回的步骤，不存在的步骤直接报错。
     - **PF-12**：`status`/`check`/`run` 回执注明判据命令由插件以系统 shell（`shell:true`）执行并重定向到 `.pairforge/last-run.log`，提示自测走 `pairforge check --preflight`，不要用 pwsh/cmd 手工复刻引号。
-    - **PF-13**：DSH 原生卡的提问/批准/验收/决策固定附带可选「补充说明」问题，选项与备注都能保留；`ask` 新增 `multi_select` 支持多选；只填文字时 `ask` 记为自定义回答，唤醒回显所选选项与备注（单选卡仍保证是/否只能选一个）。
+    - **PF-13**：DSH 原生卡的提问/批准/验收/决策固定附带可选「补充说明」问题，选项与备注都能保留；`ask` 新增 `multi_select` 支持多选；只填文字时 `ask` 记为自定义回答，唤醒回显所选选项与备注（单选卡仍保证是/否只能选一个）。因 DSH 0.3 的 approval intent 要求整个请求只能有一题，批准/验收卡不再传该 intent、改用普通双题卡，避免宿主 `BAD_INTENT` 拒绝后 `run` 静默等待。
     - **PF-14**：退回、验收、决策的备注原文进入唤醒消息、工具回执和 `status` 的「用户动作（最近）」，无备注明写「（无备注）」，超长截断标「已截断」；原生卡动作也记入 `userActions`；批准/验收卡只填备注时按字义判定，不明确按退回。
-  - **验证（2026-12-20 补丁）**：`node test/pf-test.mjs` **1469 通过 / 0 失败**；`node --check index.js` 退出 0。
+  - **2026-12-20 审计修复（9 条，门禁 G2）**：
+    - 非 `ask` 决策只填备注不选选项时，`check`/`run`/turn-stopping/约束卡都明确返回“仍未选择”并保留备注，不再吞答案或空等；`run` 在卡片被取消/跳过或写回失败时立即返回 `paused` 说明，不再空等；turn-stopping 原生卡异常记审计并唤醒 AI，不再静默吞掉。
+    - `ask` 选项匹配兼容 DSH 去掉 `(Recommended)` / `（推荐）` 后缀；`run` 选择“接受现状”后恢复原流程，继续在同轮走验收卡。
+    - 无备注统一显示为单层 `（无备注）`（含 `status` / 面板动作 / 唤醒）；原生卡无备注时计划里的 `approveNote`/`acceptNote`/`rejectNote` 统一写 `（无备注）`。
+    - `cascade_steps` 指定不存在、已作废或尚未收口的步骤必须明确报错；`decide` 传空数组给出明确错误而非裸 `TypeError`。
+    - 用户动作不再在 `flushUserActions` 时提前标 `delivered`，只有工具结果真正产出时才确认送达，工具中途抛错不会吃掉待处理动作。
+    - `self_check` 工具参数 schema 改为 `oneOf`（对象或合法 JSON 字符串），内联字符串也能通过宿主参数校验。
+  - **验证（2026-12-20 补丁）**：`node test/pf-test.mjs` **1487 通过 / 0 失败**；`node --check index.js` 退出 0。
 - **验证**：`node test/pf-test.mjs` **1446 通过 / 0 失败**；`node test/live-matrix.mjs` **68 绿 / 0 红 / 13 待人点**；重载后 `status` 为 v0.2.0。
 
 ## 0.1.7 — 2026-12-13（DSH 0.3.0-rc.1 适配 / N11 计划表编辑 / N12 选项展开 / 版本自证彻底修复）
