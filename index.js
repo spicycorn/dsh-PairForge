@@ -25,9 +25,9 @@ import {
   checkPlan, plansCard, planDetailCard, archivePlanById, reasonLabel, questionForState,
   questionLines, raiseBudget, raiseDecision, supersedeTask, syncPlan, checkTimingLine, reconcileEvidence,
   pausePlan, resumePlan, stopPlan, skipTask, reorderTasks, reopenTask, reworkTask, directiveGate,
-  activatePlan, deletePlan, reorderQueued, editPlan,
+  activatePlan, deletePlan, reorderQueued, editPlan, userNoteText,
 } from './src/pf/orchestrator.mjs';
-import { checkCountLabel, formatDuration, parsePlanTable, planCard, toolHelp, validatePlanTable, validateSelfCheck } from './src/pf/planner.mjs';
+import { checkCountLabel, commandRunnerNote, formatDuration, parsePlanTable, planCard, toolHelp, validatePlanTable, validateSelfCheck } from './src/pf/planner.mjs';
 import { rollback, listCheckpoints } from './src/pf/safety.mjs';
 import { exportEvidence } from './src/pf/evidence.mjs';
 import { getVersionInfo, markLoaded, staleVersionWarning } from './src/pf/version.mjs';
@@ -143,7 +143,7 @@ function flushUserActions(root) {
     if (!pending.length) return '';
     for (const a of pending) a.delivered = true;
     saveState(root, state);
-    const bits = pending.map((a) => `${a.action}${a.id ? ` ${a.id}` : ''}`).join('、');
+    const bits = pending.map((a) => `${a.action}${a.id ? ` ${a.id}` : ''}（${userNoteText(a.note)}）`).join('、');
     return `用户动作（刚刚处理，别忽略）：${bits}\n请立刻按它继续，不要等用户再发消息。`;
   } catch { return ''; }
 }
@@ -243,7 +243,19 @@ function questionText(question) {
   return lines.join('\n');
 }
 
-/** 让 DSH 原生提问卡问人；没有原生服务（CLI/测试）时返回 null，保留原来的待办语义。 */
+/** 只填文字没点选项时的批准/退回判断：明确反对优先，不明确按退回（安全默认）。 */
+function approvalIntentFromText(text) {
+  const value = String(text || '');
+  const rejectRe = /退回|打回|修改|拒绝|驳回|不同意|不批准|不通过|不验收|不行|不要|暂不|先不|取消|reject|decline|request changes|\bno\b/i;
+  const approveRe = /批准|同意|通过|验收|可以|开始|确认|approve|accept|\bok\b|\byes\b/i;
+  if (rejectRe.test(value)) return false;
+  if (approveRe.test(value)) return true;
+  return false;
+}
+
+/** 让 DSH 原生提问卡问人；没有原生服务（CLI/测试）时返回 null，保留原来的待办语义。
+ *  主问题之外固定加一题可选的“补充说明”（无选项，纯文本）：单选卡里输入文字会替换所选选项，
+ *  分开一题才能同时保留“选了哪项”和“用户写的条件/备注”（PF-13）。 */
 async function nativeAsk(exec, spec) {
   if (!userQuestionsService || typeof userQuestionsService.ask !== 'function' || !exec || !exec.agent) return null;
   const options = (spec.options || []).map((label) => ({ label: String(label) }));
@@ -253,18 +265,58 @@ async function nativeAsk(exec, spec) {
     header: spec.header || 'PairForge',
     ...(spec.detail ? { detail: spec.detail } : {}),
     ...(options.length ? { options } : {}),
+    ...(spec.multiSelect === true ? { multiSelect: true } : {}),
     ...(spec.intent ? { intent: spec.intent } : {}),
   };
+  const noteId = `${question.id}-note`;
+  const questions = [question];
+  if (spec.note !== false) {
+    questions.push({
+      id: noteId,
+      header: '补充说明',
+      question: '补充说明（可选）：如需附加条件或备注请写在这里；没有就点“跳过”。',
+    });
+  }
   try {
     const result = await userQuestionsService.ask({
       agent: exec.agent,
-      questions: [question],
+      questions,
       ...(exec.signal ? { signal: exec.signal } : {}),
     });
-    return (result && Array.isArray(result.answers) ? result.answers.find((item) => item.id === question.id) : null) || null;
+    const answers = result && Array.isArray(result.answers) ? result.answers : [];
+    const main = answers.find((item) => item.id === question.id) || null;
+    if (!main) return null;
+    const noteAnswer = answers.find((item) => item.id === noteId) || null;
+    const note = [main.custom, noteAnswer && noteAnswer.custom]
+      .map((value) => String(value || '').trim()).filter(Boolean).join('\n');
+    return note ? { ...main, custom: note } : { ...main };
   } catch {
     return null;
   }
+}
+
+/**
+ * 把原生卡上的决策答案写回状态：支持多选（multi_select）和只填文字不点选项的自定义回答。
+ * 返回 picked（实际命中的选项对象）与 note，供回执/唤醒原样回显给 AI。
+ */
+function applyNativeDecision(root, decision, answer) {
+  const options = decision.options || [];
+  const selected = answer && Array.isArray(answer.selected) ? answer.selected.map(String) : [];
+  let picked = options.filter((option) => selected.includes(String(option.label)));
+  if (!picked.length) picked = options.filter((option) => selected.includes(String(option.key)));
+  const note = String(answer && answer.custom || '').trim();
+  if (picked.length) {
+    const choice = picked.length > 1 ? picked.map((option) => option.key) : picked[0].key;
+    const done = decide(root, decision.id, choice, { actor: 'human', note });
+    recordNativeUserAction(root, 'decide', { id: decision.id, note });
+    return { done, picked, note, customOnly: false };
+  }
+  if (note && decision.kind === 'ask') {
+    const done = decide(root, decision.id, null, { actor: 'human', note });
+    recordNativeUserAction(root, 'decide', { id: decision.id, note });
+    return { done, picked: [], note, customOnly: true };
+  }
+  return { done: null, picked: [], note, customOnly: false };
 }
 
 /** 计划批准走 DSH 原生审批卡；返回 null 表示原生服务不可用/用户跳过。 */
@@ -282,15 +334,22 @@ async function nativePlanApproval(exec, root, plan) {
   });
   if (!answer) return null;
   const selected = Array.isArray(answer.selected) ? answer.selected : [];
-  const note = String(answer.custom || '').trim()
-    || (selected.includes(approveLabel) ? '用户在 DSH 审批卡批准' : '用户在 DSH 审批卡退回');
-  if (selected.includes(approveLabel)) {
+  const custom = String(answer.custom || '').trim();
+  let choice = '';
+  if (selected.includes(approveLabel)) choice = 'approve';
+  else if (selected.includes(rejectLabel)) choice = 'reject';
+  else if (custom) choice = approvalIntentFromText(custom) ? 'approve' : 'reject';
+  if (!choice) return null;
+  const note = custom || (choice === 'approve' ? '用户在 DSH 审批卡批准' : '用户在 DSH 审批卡退回');
+  if (choice === 'approve') {
     try { approvePlan(root, { actor: 'human', note }); } catch (error) { return { approved: false, rejected: false, error: String((error && error.message) || error) }; }
-    return { approved: true, rejected: false };
+    recordNativeUserAction(root, 'approve', { planId: plan.id, note: custom });
+    return { approved: true, rejected: false, note: custom };
   }
-  if (selected.includes(rejectLabel)) {
+  if (choice === 'reject') {
     try { rejectPlan(root, note, { actor: 'human' }); } catch (error) { return { approved: false, rejected: false, error: String((error && error.message) || error) }; }
-    return { approved: false, rejected: true };
+    recordNativeUserAction(root, 'reject', { planId: plan.id, note: custom });
+    return { approved: false, rejected: true, note: custom };
   }
   return null;
 }
@@ -310,15 +369,24 @@ async function nativeAcceptanceGate(exec, root, plan) {
   });
   if (!answer) return null;
   const selected = Array.isArray(answer.selected) ? answer.selected : [];
-  const note = String(answer.custom || '').trim()
-    || (selected.includes(acceptLabel) ? '用户在 DSH 审批卡验收通过' : '用户在 DSH 审批卡退回');
-  if (selected.includes(acceptLabel)) {
-    try { acceptPlan(root, note, { actor: 'human' }); return { accepted: true, rejected: false }; }
+  const custom = String(answer.custom || '').trim();
+  let choice = '';
+  if (selected.includes(acceptLabel)) choice = 'accept';
+  else if (selected.includes(returnLabel)) choice = 'reject';
+  else if (custom) choice = approvalIntentFromText(custom) ? 'accept' : 'reject';
+  if (!choice) return null;
+  const note = custom || (choice === 'accept' ? '用户在 DSH 审批卡验收通过' : '用户在 DSH 审批卡退回');
+  if (choice === 'accept') {
+    try { acceptPlan(root, note, { actor: 'human' }); }
     catch (error) { return { accepted: false, rejected: false, error: String((error && error.message) || error) }; }
+    recordNativeUserAction(root, 'accept', { planId: plan.id, note: custom });
+    return { accepted: true, rejected: false, note: custom };
   }
-  if (selected.includes(returnLabel)) {
-    try { rejectPlan(root, note, { actor: 'human' }); return { accepted: false, rejected: true }; }
+  if (choice === 'reject') {
+    try { rejectPlan(root, note, { actor: 'human' }); }
     catch (error) { return { accepted: false, rejected: false, error: String((error && error.message) || error) }; }
+    recordNativeUserAction(root, 'reject', { planId: plan.id, note: custom });
+    return { accepted: false, rejected: true, note: custom };
   }
   return null;
 }
@@ -1033,11 +1101,12 @@ function panelActionNotice(action, input) {
     decide: (n) => `（用户备注：${n}）`,
   };
   const withNote = note ? (NOTE_STYLE[action] || ((n) => `，备注：${n}`))(note) : '';
+  const noteNone = note ? '' : '（无备注）';
   switch (action) {
-    case 'decide': return `【PairForge 面板】已处理决策 ${id}（${value.choice || ''}）${withNote}。请据此继续。`;
+    case 'decide': return `【PairForge 面板】已处理决策 ${id}（${value.choice || ''}）${withNote}${noteNone}。请据此继续。`;
     case 'approve': return `【PairForge 面板】已批准计划 ${id}${withNote}。请继续执行（run）。`;
-    case 'accept': return `【PairForge 面板】已验收计划 ${id}${withNote}。${promoteNotice(value)}${value.explainNote ? `\n${value.explainNote}` : ''}`;
-    case 'reject': return `【PairForge 面板】已退回计划 ${id}${withNote}。请按退回意见修改后重新 plan。`;
+    case 'accept': return `【PairForge 面板】已验收计划 ${id}${withNote}${noteNone}。${promoteNotice(value)}${value.explainNote ? `\n${value.explainNote}` : ''}`;
+    case 'reject': return `【PairForge 面板】已退回计划 ${id}${withNote}${noteNone}。请按退回意见修改后重新 plan。`;
     case 'supersede': return `【PairForge 面板】已作废 ${id}${withNote}。请继续。`;
     case 'pause': return `【PairForge 面板】用户已暂停计划 ${id}${withNote}。请立刻停下，等用户继续。`;
     case 'resume': return `【PairForge 面板】用户已恢复计划 ${id}。请继续执行（run）。`;
@@ -1210,13 +1279,21 @@ function rejectTooLongArg(name, value) {
 }
 
 /** 记住"用户刚做了什么"：AI 下一次 status 立刻能看到（followup 可能排队到轮末）。 */
-function recordUserAction(root, action, payload = {}) {
+function recordUserAction(root, action, payload = {}, opts = {}) {
   try {
     const state = loadState(root);
-    const entry = { action, at: new Date().toISOString(), id: payload.planId || payload.id || payload.taskId || '', note: payload.note || '', delivered: false };
+    const entry = {
+      action, at: new Date().toISOString(), id: payload.planId || payload.id || payload.taskId || '',
+      note: String(payload.note || ''), delivered: opts.delivered === true,
+    };
     state.userActions = [...(state.userActions || []), entry].slice(-20);
     saveState(root, state);
   } catch { /* 记录失败不影响动作本身 */ }
+}
+
+/** 原生卡上的用户选择也记进 userActions：status 的「用户动作（最近）」必须看得到，并带回备注。 */
+function recordNativeUserAction(root, action, payload = {}) {
+  recordUserAction(root, action, payload, { delivered: true });
 }
 
 /** 未处理的面板动作 → 系统上下文（每步必达、不进对话）：不再依赖 followup 或 AI 主动查状态。 */
@@ -1229,7 +1306,7 @@ function panelActionsBlock(agentId) {
     if (!actions.length) return '';
     const lines = actions.slice(-6).map((item) => {
       const at = item.at ? ` @${String(item.at).slice(11, 19)}` : '';
-      const note = item.note ? `（备注：${item.note}）` : '';
+      const note = `（${userNoteText(item.note)}）`;
       return `- ${item.action || '动作'}${item.id ? ` ${item.id}` : ''}${note}${at}`;
     });
     return ['【PairForge 面板·必须处理】用户刚在面板做了以下动作，下一步必须据此推进，不许当没看见：', ...lines].join('\n');
@@ -1865,7 +1942,7 @@ const PAIRFORGE_USAGE_PROMPT = [
   '- **只做计划内的事**：想"顺手"多改点别的，先用 ask（走 DSH 原生提问卡）问用户，不要停止计划——AI 擅自发挥是这套插件要治的头号病，多做一步可能让整轮返工。',
   '- **计划没走完不许停**：一次批准 = 一次连跑到底。只要还有未完成步骤，就必须继续执行；只有真门禁（待用户批准 / 待决策 / 终检红 / 预算触顶 / 写入失败）才能停，且必须在回执里说清卡在哪一步。**需要核实事实用 ask，不要用暂停/停止计划换取确认**；回执里出现「还剩 N 步未完成」时，那句话就是命令，不是提示。',
   '- 工作区内加文件/改文件：用 rework 把文件挂进步骤（免审、直接生效）；工作区外一律先 ask 申请。',
-  '- 做错了用 reopen 标回未完成（连带同文件步骤与相关检查一起回退成灰）；发现设计不合理用 rework 改内容。别硬着头皮往下走。',
+  '- 做错了用 reopen 标回未完成（默认只连带排在该步之后的同文件步骤与相关检查；前面的已完成步骤保留，需要时可传 cascade_steps 显式指定要一起退回的步骤）；发现设计不合理用 rework 改内容。别硬着头皮往下走。',
   '- 需要用户审批的只有：计划批准、高风险步骤、验收/退回、决策卡（失败/检查/预算/重批）。**阶段进度不需要审批**：工具步骤由 run 自动标，人工步必须由 AI 或用户明确 done；仅凭文件存在不自动收口。',
   '- **批准 / 退回 / 回答决策是用户专属**：AI 只能在 DSH 原生审批/提问卡让用户回答；**所有步骤完成且终检通过后，AI 必须立即调 accept 发起验收审批卡**，用户点击确认才入账。pf approve/pf decide/pf accept 仅作 CLI 备选。',
   '- **所有审批/验收/决策文案一律指向 DSH 原生审批/提问卡或对话确认，不得写「到面板点」「面板待审里处理」**；面板只用于看项目详情/地图/计划状态。',
@@ -2099,33 +2176,37 @@ export function apply(ctx) {
               question: pending.kind === 'checks' ? '终检未通过，请选择下一步。' : '需要你决定，请选择下一步。',
               detail: pending.message || pending.reason || undefined,
               options: options.map((option) => option.label),
+              multiSelect: pending.multiSelect === true,
             });
             if (!answer) return true;
-            const selected = Array.isArray(answer.selected) ? answer.selected : [];
-            const picked = options.find((option) => selected.includes(option.label));
-            if (!picked) return true;
-            decide(root, pending.id, picked.key, { actor: 'human', note: String(answer.custom || '').trim() });
-            if (pending.kind === 'checks' && picked.key === 'retry') {
-              await wakeAgent(agent, `【PairForge】用户选择「修好后重跑检查」：先查清原因并修复，修复后再调用 check；不要未修复就直接重跑，也不要只汇报后停手。`);
-            } else if (pending.kind === 'checks' && picked.key === 'accept-as-is') {
-              await wakeAgent(agent, `【PairForge】用户已选择接受现状，计划进入待验收；立即调用 accept 发起 DSH 原生验收审批卡。`);
-            } else if (picked.key !== 'stop') {
-              await wakeAgent(agent, `【PairForge】用户已在 DSH 原生卡处理决策 ${pending.id}；继续当前计划，需要核实继续用 ask。`);
+            const applied = applyNativeDecision(root, pending, answer);
+            if (!applied.done) return true;
+            const keys = applied.picked.map((option) => option.key);
+            const pickedText = applied.picked.length
+              ? applied.picked.map((option) => option.label).join('、')
+              : `自定义回答：${applied.note}`;
+            const noteText = applied.picked.length ? userNoteText(applied.note) : '（已作为回答）';
+            if (pending.kind === 'checks' && keys.includes('retry')) {
+              await wakeAgent(agent, `【PairForge】用户选择「修好后重跑检查」（备注：${noteText}）：先查清原因并修复，修复后再调用 check；不要未修复就直接重跑，也不要只汇报后停手。`);
+            } else if (pending.kind === 'checks' && keys.includes('accept-as-is')) {
+              await wakeAgent(agent, `【PairForge】用户已选择接受现状（备注：${noteText}），计划进入待验收；立即调用 accept 发起 DSH 原生验收审批卡。`);
+            } else if (!keys.includes('stop')) {
+              await wakeAgent(agent, `【PairForge】用户已在 DSH 原生卡处理决策 ${pending.id}：${pickedText}（备注：${noteText}）；继续当前计划，需要核实继续用 ask。`);
             }
             return true;
           }
           if (plan.status === 'awaiting-approval') {
             const result = await nativePlanApproval(exec, root, plan);
             if (!result) return true;
-            if (result.approved) await wakeAgent(agent, `【PairForge】计划 ${plan.id} 已在 DSH 原生审批卡批准；立即继续执行。`);
-            else if (result.rejected) await wakeAgent(agent, `【PairForge】计划 ${plan.id} 已在 DSH 原生审批卡退回；按意见修改后重新 plan/run。`);
+            if (result.approved) await wakeAgent(agent, `【PairForge】计划 ${plan.id} 已在 DSH 原生审批卡批准（备注：${userNoteText(result.note)}）；立即继续执行。`);
+            else if (result.rejected) await wakeAgent(agent, `【PairForge】计划 ${plan.id} 已在 DSH 原生审批卡退回（备注：${userNoteText(result.note)}）；按意见修改后重新 plan/run。`);
             return true;
           }
           if (plan.status === 'awaiting-acceptance') {
             const result = await nativeAcceptanceGate(exec, root, plan);
             if (!result) return true;
-            if (result.accepted) await wakeAgent(agent, `【PairForge】计划 ${plan.id} 已在 DSH 原生验收审批卡验收；按流程更新项目图谱。`);
-            else if (result.rejected) await wakeAgent(agent, `【PairForge】计划 ${plan.id} 已在 DSH 原生验收审批卡退回；按意见修改后重新 plan/run。`);
+            if (result.accepted) await wakeAgent(agent, `【PairForge】计划 ${plan.id} 已在 DSH 原生验收审批卡验收（备注：${userNoteText(result.note)}）；按流程更新项目图谱。`);
+            else if (result.rejected) await wakeAgent(agent, `【PairForge】计划 ${plan.id} 已在 DSH 原生验收审批卡退回（备注：${userNoteText(result.note)}）；按意见修改后重新 plan/run。`);
             return true;
           }
         } catch { /* 原生卡失败不阻塞收尾；保留原来的续跑判定 */ }
@@ -2345,7 +2426,7 @@ export function apply(ctx) {
             acceptance: { type: 'string', description: '验收方式：人怎么一眼判断对错' },
           },
           additionalProperties: true,
-          description: 'plan：提交前四项自检（**必填**）。每项至少 8 个字并写清具体对象；"已自检/无/正常"这类空话会被逐项拒绝。',
+          description: 'plan：提交前四项自检（**必填**）。优先直接传对象；若传字符串必须是合法 JSON（正文里的 ASCII 双引号要转义成 \\"，或改用「」等全角引号），否则会明确报“不是合法 JSON”。每项至少 8 个字并写清具体对象；"已自检/无/正常"这类空话会被逐项拒绝。',
         },
         checks: {
           type: 'array',
@@ -2388,7 +2469,8 @@ export function apply(ctx) {
           description: 'rework：按 task 覆盖计划表该行四列（步骤/文件/改动内容/验收）；字符串 "步骤 | 文件 | 改动内容 | 验收" 也接受。改标题/说明/文件时插件会自动同步该行。',
         },
         add_files: { type: 'array', items: { type: 'string' }, description: 'rework：往这一步追加文件（工作区内免审；工作区外先 ask）' },
-        cascade: { type: 'boolean', description: 'reopen：是否连带同文件步骤一起回退（默认 true）' },
+        cascade: { type: 'boolean', description: 'reopen：是否连带排在该步之后的同文件步骤一起回退（默认 true；排在前面的已完成步骤保留）' },
+        cascade_steps: { type: 'array', items: { type: 'string' }, description: 'reopen：显式指定还要一起退回的步骤 id（可选）。给了它就不再自动按同文件连带，只退回 task + 这些步骤。' },
         directive_text: { type: 'string', description: 'directive：用户约束原文（用户在聊天里说的规则，由 AI 记录进来）' },
         directive_scope: { type: 'array', items: { type: 'string' }, description: 'directive：可选，约束适用的文件/动作范围（如 app/package.json）；只在这些文件上命中，减少一步一卡' },
         directive_op: { type: 'string', description: 'directive：add（默认）/ remove' },
@@ -2421,7 +2503,8 @@ export function apply(ctx) {
         },
         message: { type: 'string', description: 'ask：要人拍板的问题正文' },
         files: { type: 'array', items: { type: 'string' }, description: 'ask/rework：ask 传 files 只作为问题附注（0.1.5 起不再作为范围硬门）；rework 用它替换步骤文件清单' },
-        options: { type: 'array', items: { type: 'string' }, description: 'ask：选项（字符串数组；至少一个）。人用 decide 回答。' },
+        options: { type: 'array', items: { type: 'string' }, description: 'ask：选项（字符串数组；至少一个）。人在 DSH 原生提问卡回答；卡片另有“补充说明”问题，可保留所选并写备注。' },
+        multi_select: { type: 'boolean', description: 'ask：是否多选（默认 false）。需要同时选多个选项时开；卡片会显示复选框，仍可在“补充说明”题写备注。' },
         note: { type: 'string', description: 'done/reopen/rework/supersede/archive：说明（supersede 时是作废原因，必填）' },
         max_steps: { type: 'number', description: 'run：本次最多执行多少子任务' },
         stop_before: { type: 'array', items: { type: 'string' }, description: 'run：在这些子任务 id 之前暂停（如 ["S3"]，可逐个确认后再执行）' },
@@ -2552,7 +2635,8 @@ export function apply(ctx) {
           }
           const detailTable = validatePlanTable(tableInput, declaredSteps ? declaredSteps.length : null);
           /* 四项自检同样必填、且不能敷衍（缺项/太短/空话逐项报错）。 */
-          const selfCheck = validateSelfCheck(args.self_check);
+          /* plan_file 里的 self_check 也必须生效，不能只认内联 args（否则文件里写了仍报四项全缺）。 */
+          const selfCheck = validateSelfCheck(spec.self_check !== undefined ? spec.self_check : args.self_check);
           const stepsForPlan = declaredSteps || detailTable.map((row) => ({ title: row.step, files: row.files, desc: row.change }));
           const budgetObj = spec.budget && typeof spec.budget === 'object' ? spec.budget : {};
           const budgetValue = (key) => (spec[`budget_${key}`] !== undefined ? spec[`budget_${key}`] : budgetObj[key]);
@@ -2616,7 +2700,9 @@ export function apply(ctx) {
                 decision: gateDecision, paused: true, reason: 'directive', root,
               });
             }
-            decide(root, gateDecision.id, picked.key, { actor: 'human', note: String(gateAnswer.custom || '').trim() });
+            const gateNote = String(gateAnswer.custom || '').trim();
+            decide(root, gateDecision.id, picked.key, { actor: 'human', note: gateNote });
+            recordNativeUserAction(root, 'decide', { id: gateDecision.id, note: gateNote });
           }
           const stopBefore = args.stop_before === undefined
             ? []
@@ -2629,6 +2715,7 @@ export function apply(ctx) {
             const lines = [`预检（pre-flight，不作为门禁）：${checkCountLabel(pre.passed, pre.total, pre.inconclusive)}`];
             for (const c of pre.results || []) lines.push(`${c.inconclusive ? '⚠' : c.passed ? '✔' : '✗'} ${c.id} ${c.title} — ${c.observed}`);
             lines.push('只预检：未执行计划、未改计划状态；要执行请再 run（不带 preflight）。');
+            if ((pre.results || []).length) lines.push(commandRunnerNote());
             const fresh = loadState(root);
             return result(lines.join('\n'), { preflight: pre, plan: fresh.plan, phase: fresh.phase, root });
           }
@@ -2653,7 +2740,7 @@ export function apply(ctx) {
             if (nativeApproval && nativeApproval.approved) {
               /* 原生审批已通过，继续往下执行。 */
             } else if (nativeApproval && nativeApproval.rejected) {
-              return result('计划已被你在 DSH 审批卡退回，未执行。请按退回意见修改后重新 plan，再 run；不要停在这里。', { paused: true, phase: loadState(root).phase, reason: 'rejected', plan: loadState(root).plan, root });
+              return result(`计划已被你在 DSH 审批卡退回，未执行（备注：${userNoteText(nativeApproval.note)}）。请按退回意见修改后重新 plan，再 run；不要停在这里。`, { paused: true, phase: loadState(root).phase, reason: 'rejected', plan: loadState(root).plan, root });
             } else {
               const waitSession = agentIdOf(exec);
               if (waitSession) waitingSessions.add(waitSession);
@@ -2692,22 +2779,28 @@ export function apply(ctx) {
                 intent: { kind: 'approval', approve: acceptLabel, reject: returnLabel },
               });
               const selected = nativeAnswer && Array.isArray(nativeAnswer.selected) ? nativeAnswer.selected : [];
-              if (selected.includes(acceptLabel)) {
-                const note = String(nativeAnswer.custom || '').trim() || '用户在 DSH 审批卡验收通过';
+              const acceptCustom = String(nativeAnswer && nativeAnswer.custom || '').trim();
+              const acceptChoice = selected.includes(acceptLabel) ? 'accept'
+                : (selected.includes(returnLabel) ? 'reject'
+                  : (acceptCustom ? (approvalIntentFromText(acceptCustom) ? 'accept' : 'reject') : ''));
+              if (acceptChoice === 'accept') {
+                const note = acceptCustom || '用户在 DSH 审批卡验收通过';
                 try {
                   const accepted = acceptPlan(root, note, { actor: 'human' });
+                  recordNativeUserAction(root, 'accept', { planId: before.plan.id, note: acceptCustom });
                   recordRunOutcome(root, 'ok', '');
-                  return result(`✔ 计划 ${accepted.id} 已在 DSH 审批卡验收通过。`, { plan: accepted, root, question: questionForState(root) });
+                  return result(`✔ 计划 ${accepted.id} 已在 DSH 审批卡验收通过（备注：${userNoteText(acceptCustom)}）。`, { plan: accepted, root, question: questionForState(root) });
                 } catch (error) {
                   return result(`验收卡已通过，但写回失败：${(error && error.message) || error}`, { plan: loadState(root).plan, root, paused: true });
                 }
               }
-              if (selected.includes(returnLabel)) {
-                const note = String(nativeAnswer.custom || '').trim() || '用户在 DSH 审批卡退回';
+              if (acceptChoice === 'reject') {
+                const note = acceptCustom || '用户在 DSH 审批卡退回';
                 try {
                   rejectPlan(root, note, { actor: 'human' });
+                  recordNativeUserAction(root, 'reject', { planId: before.plan.id, note: acceptCustom });
                   recordRunOutcome(root, 'ok', '');
-                  return result(`计划 ${before.plan.id} 已在 DSH 审批卡退回修改。`, { plan: loadState(root).plan, root, question: questionForState(root) });
+                  return result(`计划 ${before.plan.id} 已在 DSH 审批卡退回修改（备注：${userNoteText(acceptCustom)}）。`, { plan: loadState(root).plan, root, question: questionForState(root) });
                 } catch (error) {
                   return result(`退回卡已选择，但写回失败：${(error && error.message) || error}`, { plan: loadState(root).plan, root, paused: true });
                 }
@@ -2748,15 +2841,21 @@ export function apply(ctx) {
                 question: nativeDecision.message || '请选择下一步',
                 detail: nativeDecision.reason || undefined,
                 options: nativeDecision.options.map((option) => option.label),
+                multiSelect: nativeDecision.multiSelect === true,
               });
-              const selected = answer && Array.isArray(answer.selected) ? answer.selected : [];
-              const picked = nativeDecision.options.find((option) => selected.includes(option.label));
-              if (picked) {
-                decide(root, nativeDecision.id, picked.key, { actor: 'human', note: String(answer.custom || '').trim() });
-                if (nativeDecision.kind === 'checks' && picked.key === 'retry') {
+              const appliedRun = answer ? applyNativeDecision(root, nativeDecision, answer) : null;
+              const pickedKeys = appliedRun ? appliedRun.picked.map((option) => option.key) : [];
+              if (appliedRun && appliedRun.done) {
+                if (nativeDecision.kind === 'checks' && pickedKeys.includes('retry')) {
                   const now = loadState(root);
-                  return result('用户选择「修好后重跑检查」：先查清原因并修复，修复后再调用 check；不要未修复就直接重跑，也不要只汇报后停手。', {
+                  return result(`用户选择「修好后重跑检查」（备注：${userNoteText(appliedRun.note)}）：先查清原因并修复，修复后再调用 check；不要未修复就直接重跑，也不要只汇报后停手。`, {
                     paused: true, phase: now.phase, reason: 'check-retry', plan: now.plan, root,
+                  });
+                }
+                if (nativeDecision.kind === 'checks' && pickedKeys.includes('accept-as-is')) {
+                  const now = loadState(root);
+                  return result(`用户已选择接受现状（备注：${userNoteText(appliedRun.note)}），计划进入待验收：**下一步立即调用 accept 发起 DSH 原生验收审批卡**。`, {
+                    paused: false, phase: now.phase, reason: '', plan: now.plan, root,
                   });
                 }
                 continue;
@@ -2789,6 +2888,7 @@ export function apply(ctx) {
             ? `⊘ 已作废（未执行）：${out.superseded.map((s) => `${s.id}${s.reason ? `（${s.reason}）` : ''}`).join('、')}`
             : '';
           const timingText = checkTimingLine(checks);
+          const runnerNote = (checks.length || (out.checksTotal || 0) > 0) ? commandRunnerNote() : '';
           const waitNote = out.paused && waitedMs > 0 ? waitText(waitedMs) : '';
           /* 执行纪律：计划没走完就自己停是不允许的——回执里把"还剩几步"顶在最前面。 */
           let mustContinue = '';
@@ -2803,7 +2903,7 @@ export function apply(ctx) {
               nextCard = '**下一步：立即调用 accept 发起 DSH 原生验收审批卡**，不要只在聊天里汇报完成，也不要等用户再发消息。';
             }
           } catch { /* 读不到状态就不加这句，别影响主回执 */ }
-          return result([questionText(out.question), mustContinue, nextCard, waitNote, head, preflightText, supersededText, checkText, timingText, warningText(warnings), ...(out.progress || [])].filter(Boolean).join('\n'), {
+          return result([questionText(out.question), mustContinue, nextCard, waitNote, head, preflightText, supersededText, checkText, timingText, runnerNote, warningText(warnings), ...(out.progress || [])].filter(Boolean).join('\n'), {
             paused: !!out.paused, phase: out.phase, reason: out.reason || '',
             question: out.question,
             pending: out.pending, results: out.results, checks, decisions: out.decisions,
@@ -2830,24 +2930,24 @@ export function apply(ctx) {
                 options: options.map((option) => option.label),
               });
               if (!answer) break;
-              const selected = Array.isArray(answer.selected) ? answer.selected : [];
-              const picked = options.find((option) => selected.includes(option.label));
+              const appliedCheck = applyNativeDecision(root, pendingCheck, answer);
+              const picked = appliedCheck.picked[0];
               if (!picked) break;
-              decide(root, pendingCheck.id, picked.key, { actor: 'human', note: String(answer.custom || '').trim() });
+              const checkNote = userNoteText(appliedCheck.note);
               if (picked.key === 'retry') {
                 const st = loadState(root);
-                return result('用户选择「修好后重跑检查」：先查清原因并修复，修复后再调用 check；不要未修复就直接重跑，也不要只汇报后停手。', {
+                return result(`用户选择「修好后重跑检查」（备注：${checkNote}）：先查清原因并修复，修复后再调用 check；不要未修复就直接重跑，也不要只汇报后停手。`, {
                   passed: false, phase: st.phase, reason: 'check-retry', plan: st.plan, checks: out.results, root,
                 });
               }
               if (picked.key === 'accept-as-is') {
                 const st = loadState(root);
-                return result(`✔ 已接受现状并进入待验收：**下一步立即调用 accept 发起 DSH 原生验收审批卡**。`, {
+                return result(`✔ 已接受现状并进入待验收（备注：${checkNote}）：**下一步立即调用 accept 发起 DSH 原生验收审批卡**。`, {
                   passed: true, overridden: true, checks: out.results, plan: st.plan, phase: st.phase, root,
                 });
               }
               const st = loadState(root);
-              return result('计划已停止。', { passed: false, plan: st.plan, phase: st.phase, stopped: st.stopped, root });
+              return result(`计划已停止（备注：${checkNote}）。`, { passed: false, plan: st.plan, phase: st.phase, stopped: st.stopped, root });
             }
           }
           const passedCount = out.results.filter((c) => c.passed).length;
@@ -2856,6 +2956,7 @@ export function apply(ctx) {
             const lines = [`预检（pre-flight，不作为门禁）：${checkCountLabel(passedCount, out.results.length, inconclusiveCount)}`];
             for (const c of out.results) lines.push(`${c.inconclusive ? '⚠' : c.passed ? '✔' : '✗'} ${c.id} ${c.title} — ${c.observed}`);
             lines.push('预检不改计划状态、不产生决策卡；要做门禁请用 check（不带 preflight）。');
+            if (out.results.length) lines.push(commandRunnerNote());
             if (warnings.length) lines.push(warningText(warnings));
             return result(lines.join('\n'), {
               checks: out.results, plan: out.plan, phase: loadState(root).phase,
@@ -2871,6 +2972,7 @@ export function apply(ctx) {
           const lines = out.results.map((c) => `${c.inconclusive ? '⚠' : c.passed ? '✔' : '✗'} ${c.id} ${c.title} — ${c.observed}${Number.isFinite(c.durationMs) ? `（${formatDuration(c.durationMs)}）` : ''}`);
           const timing = checkTimingLine(out.results);
           if (timing) lines.push(timing);
+          lines.push(commandRunnerNote());
           lines.push(out.passed
             ? (out.ready ? `✔ 验收检查通过${inconclusiveCount ? `（${inconclusiveCount} 条环境受限未判定，交由 CI）` : ''}` : '✔ 验收检查通过，但子任务未全部完成或计划未批准')
             : `⚠ 终检未通过：${checkCountLabel(passedCount, out.results.length, inconclusiveCount)}；未进入验收`);
@@ -2914,13 +3016,18 @@ export function apply(ctx) {
           }
           const selected = Array.isArray(answer.selected) ? answer.selected : [];
           const note = String(answer.custom || '').trim();
-          if (selected.includes(acceptLabel)) {
+          const choice = selected.includes(acceptLabel) ? 'accept'
+            : (selected.includes(returnLabel) ? 'reject'
+              : (note ? (approvalIntentFromText(note) ? 'accept' : 'reject') : ''));
+          if (choice === 'accept') {
             const accepted = acceptPlan(root, note || '用户在 DSH 审批卡验收通过', { actor: 'human', planId: before.plan.id });
-            return result(`✔ 计划 ${accepted.id} 已在 DSH 审批卡验收通过。`, { plan: accepted, root, question: questionForState(root) });
+            recordNativeUserAction(root, 'accept', { planId: before.plan.id, note });
+            return result(`✔ 计划 ${accepted.id} 已在 DSH 审批卡验收通过（备注：${userNoteText(note)}）。`, { plan: accepted, root, question: questionForState(root) });
           }
-          if (selected.includes(returnLabel)) {
+          if (choice === 'reject') {
             rejectPlan(root, note || '用户在 DSH 审批卡退回', { actor: 'human', planId: before.plan.id });
-            return result(`计划 ${before.plan.id} 已在 DSH 审批卡退回修改。`, { plan: loadState(root).plan, root, question: questionForState(root) });
+            recordNativeUserAction(root, 'reject', { planId: before.plan.id, note });
+            return result(`计划 ${before.plan.id} 已在 DSH 审批卡退回修改（备注：${userNoteText(note)}）。`, { plan: loadState(root).plan, root, question: questionForState(root) });
           }
           throw new Error('验收卡未给出明确选择：请用户选择“验收通过”或“退回修改”。');
         }
@@ -2940,7 +3047,10 @@ export function apply(ctx) {
           const fileNote = Array.isArray(args.files) && args.files.length
             ? `\n（附：${args.files.join('、')}——仅记录，不再作为范围硬门）`
             : '';
-          const decision = raiseDecision(root, { message: `${args.message || ''}${fileNote}`, options: args.options, taskId: args.task || '' });
+          const decision = raiseDecision(root, {
+            message: `${args.message || ''}${fileNote}`, options: args.options, taskId: args.task || '',
+            multiSelect: args.multi_select === true,
+          });
           /* 新升起的这条就是当前的问题：直接按它生成问题块，不依赖"最新待决"的歧义。 */
           const q = {
             kind: 'decision', decisionId: decision.id, question: decision.message,
@@ -2958,14 +3068,16 @@ export function apply(ctx) {
               question: decision.message,
               detail: fileNote.trim() || undefined,
               options: nativeOptions,
+              multiSelect: decision.multiSelect === true,
             });
             if (answer) {
-              const selected = Array.isArray(answer.selected) ? answer.selected : [];
-              const picked = (decision.options || []).find((o) => selected.includes(o.label))
-                || (selected.length === 1 ? (decision.options || []).find((o) => selected[0] === o.key) : null);
-              if (picked) {
-                const done = decide(root, decision.id, picked.key, { actor: 'human', note: String(answer.custom || '').trim() });
-                return result(`✔ 决策 ${decision.id} 已在 DSH 原生提问中回答：${picked.label}`, { decision: done, question: questionForState(root), root });
+              const applied = applyNativeDecision(root, decision, answer);
+              if (applied.done) {
+                const pickedText = applied.picked.length
+                  ? applied.picked.map((option) => option.label).join('、')
+                  : `自定义回答：${applied.note}`;
+                const noteText = applied.picked.length ? `（备注：${userNoteText(applied.note)}）` : '（已作为回答）';
+                return result(`✔ 决策 ${decision.id} 已在 DSH 原生提问中回答：${pickedText}${noteText}`, { decision: applied.done, question: questionForState(root), root });
               }
             }
           }
@@ -2987,11 +3099,15 @@ export function apply(ctx) {
         case 'reopen': {
           const task = reopenTask(root, args.task || args.taskId, args.note || '', {
             actor: 'agent', cascade: args.cascade !== false, planId: args.plan_id || '',
+            cascadeSteps: Array.isArray(args.cascade_steps)
+              ? args.cascade_steps
+              : (typeof args.cascade_steps === 'string' && args.cascade_steps.trim() ? [args.cascade_steps] : null),
           });
           const last = task.lastReopen || { cascaded: [], checks: [] };
           const lines = [`✔ 计划 ${planEcho(root, args)} · ${task.id} 已标回未完成（灰）：${task.reopenReason || '（未写原因）'}`];
-          if (last.cascaded.length) lines.push(`连带复改（同文件步骤）：${last.cascaded.join('、')}`);
+          if (last.cascaded.length) lines.push(`连带退回：${last.cascaded.join('、')}`);
           if (last.checks.length) lines.push(`已清掉检查结果，需要重跑：${last.checks.join('、')}`);
+          if (!last.cascaded.length) lines.push('未自动连带其他步骤；需要一起退回时用 cascade_steps 显式指定步骤 id。');
           lines.push('改完后用 done 收口（工具步骤由 run 自动标）；全部绿了再 check/验收。');
           return result(lines.join('\n'), { task, plan: loadState(root).plan, root });
         }

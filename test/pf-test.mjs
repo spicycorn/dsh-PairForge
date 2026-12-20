@@ -5483,6 +5483,208 @@ function assertToolDefinition(def) {
     }
   }
 
+  /* ---------- PF-10～PF-14（2026-12-19 测评回归） ---------- */
+  {
+    const planner = await import('../src/pf/planner.mjs');
+    const loadPfHost = async (userQuestions) => {
+      const mod = await import(pathToFileURL(path.join(ROOT, 'index.js')).href);
+      let tool = null;
+      let onStop = null;
+      mod.apply({
+        tools: { register: (definition) => { tool = definition; return () => {}; }, guard: () => () => {} },
+        effect: (fn) => fn(),
+        get: (key) => (key === 'userQuestions' ? userQuestions : undefined),
+        on: (event, handler) => { if (event === 'agent/turn-stopping') onStop = handler; },
+      });
+      return { tool, onStop };
+    };
+    const goodSelf = {
+      boundary: '只改测试用临时文件不改任何真实目录',
+      failure: '解析分支写反会把合法 JSON 误报成缺项',
+      counter: '把未转义双引号塞进字符串必须报不是合法 JSON',
+      acceptance: 'node --check 退出零且自测全部通过',
+    };
+    /* PF-10：字符串 self_check 的两种失败必须说清，且 plan_file 里的四项也要生效。 */
+    let selfBadJson = '';
+    try { planner.validateSelfCheck('{"boundary":"含 "引号" 的文本"}'); } catch (error) { selfBadJson = error.message; }
+    ok(/self_check 不是合法 JSON/.test(selfBadJson) && !/缺「边界|缺「失败模式/.test(selfBadJson),
+      'PF-10：非法 JSON 不再误报四项全缺', selfBadJson.slice(0, 120));
+    const selfGood = planner.validateSelfCheck(JSON.stringify(goodSelf));
+    ok(selfGood.boundary === goodSelf.boundary && selfGood.acceptance === goodSelf.acceptance,
+      'PF-10：合法 JSON 字符串 self_check 照常接受');
+    let selfMissing = '';
+    try { planner.validateSelfCheck(JSON.stringify({ ...goodSelf, acceptance: '' })); } catch (error) { selfMissing = error.message; }
+    ok(/缺「验收方式/.test(selfMissing), 'PF-10：合法 JSON 但缺字段仍逐项报缺项', selfMissing.slice(0, 120));
+    {
+      const dSelf = tmp('pf10-planfile-self');
+      const hostSelf = await loadPfHost(undefined);
+      fs.writeFileSync(path.join(dSelf, 'plan.json'), JSON.stringify({
+        goal: 'plan_file 自检取值', steps: [{ title: '一步', files: ['s.txt'] }], self_check: goodSelf,
+      }));
+      const planned = await hostSelf.tool.execute({
+        action: 'plan', root: dSelf, plan_file: 'plan.json',
+        plan_table: '一步 | s.txt | 写 s.txt | s.txt 存在',
+      }, { agent: { id: 'session-pf10' } });
+      ok(planned.plan && planned.plan.selfCheck && planned.plan.selfCheck.boundary === goodSelf.boundary,
+        'PF-10：plan_file 里的 self_check 被真正读取');
+    }
+
+    /* PF-11：重开后面的步骤不把前面已完成的同文件步骤一起拖灰；可显式指定连带步骤。 */
+    {
+      const dReopen = tmp('pf11-reopen-order');
+      createPlan(dReopen, '重开顺序', {
+        steps: [
+          { title: '先改入口', files: ['a.txt'] },
+          { title: '再补说明', files: ['a.txt'] },
+          { title: '无关步骤', files: ['b.txt'] },
+        ],
+      });
+      approvePlan(dReopen);
+      markTaskDone(dReopen, 'S1', '入口已完成', { actor: 'agent' });
+      markTaskDone(dReopen, 'S2', '说明已完成', { actor: 'agent' });
+      markTaskDone(dReopen, 'S3', '无关步骤', { actor: 'agent' });
+      reopenTask(dReopen, 'S2', '第二步要重做', { actor: 'agent' });
+      const afterReopen = loadState(dReopen).plan.tasks;
+      ok(afterReopen[0].done === true && afterReopen[1].done === false,
+        'PF-11：重开 S2 时前面的同文件 S1 保持完成', JSON.stringify(afterReopen.map((t) => [t.id, t.done])));
+      markTaskDone(dReopen, 'S2', '补齐第二步', { actor: 'agent' });
+      reopenTask(dReopen, 'S2', '显式连带 S1', { actor: 'agent', cascadeSteps: ['S1'] });
+      const afterExplicit = loadState(dReopen).plan.tasks;
+      ok(afterExplicit[0].done === false && afterExplicit[0].reopenCascadeFrom === 'S2',
+        'PF-11：cascade_steps 可显式指定前面的步骤一起退回', JSON.stringify(afterExplicit.map((t) => [t.id, t.done, t.reopenCascadeFrom])));
+      markTaskDone(dReopen, 'S2', '再补齐第二步', { actor: 'agent' });
+      let badStep = '';
+      try { reopenTask(dReopen, 'S2', '错 id', { actor: 'agent', cascadeSteps: ['S99'] }); }
+      catch (error) { badStep = error.message; }
+      ok(/不存在/.test(badStep), 'PF-11：cascade_steps 含不存在的步骤必须报错', badStep.slice(0, 80));
+    }
+
+    /* PF-12：判据命令执行方式提示出现在 status/check 回执。 */
+    {
+      const note = planner.commandRunnerNote();
+      ok(/shell:true/.test(note) && /preflight/.test(note), 'PF-12：执行方式提示说明 shell 与自测入口', note.slice(0, 100));
+      const dHint = tmp('pf12-runner-note');
+      createPlan(dHint, '判据提示', {
+        steps: [{ title: '一步', files: ['a.txt'] }],
+        checks: [{ command: 'node -e "process.exit(0)"', expect: 'exit 0' }],
+      });
+      const statusText = statusCard(dHint).text || '';
+      ok(/判据命令由插件以系统 shell 执行/.test(statusText), 'PF-12：status 回执带判据命令执行方式', statusText.slice(0, 160));
+    }
+
+    /* PF-13 / PF-14：原生卡备注与多选回传、唤醒回显、只填备注的批准/退回判定。 */
+    {
+      const dAsk = tmp('pf13-ask-multi');
+      createPlan(dAsk, '原生卡备注与多选', { steps: [{ title: '一步', files: ['a.txt'] }] });
+      let askRequest = null;
+      const hostAsk = await loadPfHost({
+        ask: async (request) => {
+          askRequest = request;
+          const main = request.questions[0];
+          return {
+            answers: [
+              { id: main.id, selected: ['路线甲', '路线丙'] },
+              { id: `${main.id}-note`, selected: [], custom: '本地目录由我来定' },
+            ],
+          };
+        },
+      });
+      const askOut = await hostAsk.tool.execute({
+        action: 'ask', root: dAsk, message: '走哪条路线？', options: ['路线甲', '路线乙', '路线丙'], multi_select: true,
+      }, { agent: { id: 'session-pf13-ask' } });
+      const decisionState = loadState(dAsk).decisions[0];
+      ok(askRequest && askRequest.questions.length === 2 && askRequest.questions[0].multiSelect === true,
+        'PF-13：ask 多选开启复选框并另带补充说明问题', JSON.stringify(askRequest && askRequest.questions.map((q) => [q.id, q.multiSelect, (q.options || []).length])));
+      ok(decisionState && decisionState.choiceKey === 'opt1,opt3' && decisionState.note === '本地目录由我来定',
+        'PF-13：多选选项与补充说明同时写回决策', JSON.stringify(decisionState && { key: decisionState.choiceKey, note: decisionState.note }));
+      ok(/路线甲、路线丙/.test(String(askOut.text)) && /本地目录由我来定/.test(String(askOut.text)),
+        'PF-13：ask 回执回显所选选项和备注', String(askOut.text));
+      /* 只填文字不点选项：ask 记为自定义回答，不能吞掉用户原话。 */
+      const hostCustom = await loadPfHost({
+        ask: async (request) => ({
+          answers: [{ id: request.questions[0].id, selected: [], custom: '选丁，并且先做只读检查' }],
+        }),
+      });
+      const customOut = await hostCustom.tool.execute({
+        action: 'ask', root: dAsk, message: '走哪条路线？', options: ['路线甲', '路线乙', '路线丙'],
+      }, { agent: { id: 'session-pf13-custom' } });
+      const customDecision = loadState(dAsk).decisions.slice(-1)[0];
+      ok(customDecision && customDecision.choiceKey === 'custom' && /选丁/.test(customDecision.note || ''),
+        'PF-13：只填文字的 ask 答案落为自定义回答', JSON.stringify(customDecision && { key: customDecision.choiceKey, note: customDecision.note }));
+      ok(/自定义回答/.test(String(customOut.text)) && /选丁/.test(String(customOut.text)),
+        'PF-13：自定义回答回执原样回显', String(customOut.text));
+      /* 唤醒必须回显所选与备注（PF-13），且备注写进 status 的用户动作（PF-14）。 */
+      const dWake = tmp('pf13-wake-echo');
+      createPlan(dWake, '唤醒回显', { steps: [{ title: '一步', files: ['a.txt'] }] });
+      const raised = raiseDecision(dWake, { message: '选哪条路线？', options: ['路线甲', '路线乙'] });
+      let wakeText = '';
+      let stopAskRequest = null;
+      const hostWake = await loadPfHost({
+        ask: async (request) => {
+          stopAskRequest = request;
+          const main = request.questions[0];
+          return {
+            answers: [
+              { id: main.id, selected: ['路线乙'] },
+              { id: `${main.id}-note`, selected: [], custom: '本地目录由我来定' },
+            ],
+          };
+        },
+      });
+      await hostWake.tool.execute({ action: 'status', root: dWake }, { agent: { id: 'session-pf13-wake' } });
+      await hostWake.onStop({ agent: { id: 'session-pf13-wake', status: 'idle', followup: async (message) => { wakeText = message.content[0].text; } } });
+      ok(stopAskRequest && stopAskRequest.questions.length === 2 && stopAskRequest.questions[0].multiSelect !== true,
+        'PF-13：普通决策卡保持单选并带补充说明问题', JSON.stringify(stopAskRequest && stopAskRequest.questions.map((q) => q.multiSelect)));
+      ok(/路线乙/.test(wakeText) && /本地目录由我来定/.test(wakeText),
+        'PF-13：原生卡唤醒回显所选选项与备注', wakeText.slice(0, 180));
+      const statusAfterWake = statusCard(dWake).text || '';
+      ok(/用户动作（最近）/.test(statusAfterWake) && /本地目录由我来定/.test(statusAfterWake),
+        'PF-14：status 的用户动作显示备注原文', statusAfterWake.slice(0, 220));
+      ok(raised && loadState(dWake).decisions.find((d) => d.id === raised.id).choiceKey === 'opt2',
+        'PF-13：唤醒后决策已写回所选 key');
+      /* 批准卡只填备注：按字义判断，不明确按退回。 */
+      const dReject = tmp('pf14-approval-note');
+      createPlan(dReject, '只填备注的批准卡', { steps: [{ title: '一步', files: ['a.txt'] }] });
+      let approvalRequest = null;
+      const hostReject = await loadPfHost({
+        ask: async (request) => {
+          approvalRequest = request;
+          const main = request.questions[0];
+          return { answers: [{ id: main.id, selected: [], custom: '退回修改，先补测试' }] };
+        },
+      });
+      const rejectedOut = await hostReject.tool.execute({ action: 'run', root: dReject, max_steps: 0 }, { agent: { id: 'session-pf14-reject' } });
+      ok(approvalRequest && approvalRequest.questions.length === 2,
+        'PF-14：批准卡带补充说明问题');
+      ok(/退回/.test(String(rejectedOut.text)) && /先补测试/.test(String(rejectedOut.text)),
+        'PF-14：批准卡只填退回备注时回执带备注原文', String(rejectedOut.text));
+      const rejectedActions = loadState(dReject).userActions || [];
+      ok(rejectedActions.some((a) => a.action === 'reject' && /先补测试/.test(a.note || '')),
+        'PF-14：原生卡退回写入 userActions 并保留备注', JSON.stringify(rejectedActions.slice(-2)));
+      /* 只填“批准”字义：通过；不明确字义：按退回。 */
+      const dApproveNote = tmp('pf14-approval-infer');
+      createPlan(dApproveNote, '字义批准', { steps: [{ title: '一步', files: ['b.txt'] }] });
+      const hostApproveNote = await loadPfHost({
+        ask: async (request) => ({
+          answers: [{ id: request.questions[0].id, selected: [], custom: '批准，开始执行' }],
+        }),
+      });
+      await hostApproveNote.tool.execute({ action: 'run', root: dApproveNote, max_steps: 0 }, { agent: { id: 'session-pf14-approve' } });
+      ok(loadState(dApproveNote).plan && loadState(dApproveNote).plan.status === 'approved',
+        'PF-14：批准卡只填明确批准字义时按批准处理');
+      const dAmbiguous = tmp('pf14-ambiguous');
+      createPlan(dAmbiguous, '不明确按退回', { steps: [{ title: '一步', files: ['c.txt'] }] });
+      const hostAmbiguous = await loadPfHost({
+        ask: async (request) => ({
+          answers: [{ id: request.questions[0].id, selected: [], custom: '我再看看' }],
+        }),
+      });
+      const ambiguousOut = await hostAmbiguous.tool.execute({ action: 'run', root: dAmbiguous, max_steps: 0 }, { agent: { id: 'session-pf14-ambig' } });
+      ok(/退回/.test(String(ambiguousOut.text)) && /我再看看/.test(String(ambiguousOut.text)),
+        'PF-14：只填不明确文字按退回并带备注', String(ambiguousOut.text));
+    }
+  }
+
   /* ---------- G 组（防"改坏了还全绿"）：每个源文件必须过语法检查 ---------- */
   {
     /* 事故背景（2026-12-12，就发生在恢复之后）：手改 client.js 少了一个右括号，

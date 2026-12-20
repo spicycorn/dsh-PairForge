@@ -9,8 +9,8 @@ import {
 import { checkpoint, inside, maxRisk, rollback } from './safety.mjs';
 import { evaluateCheck, execTool, gitBranchInfo, gitChangedFiles, toolByName } from './tools.mjs';
 import {
-  checkCountLabel, checkSummary, checkTypeLabel, checkTypeNote, commandsFrom, formatDuration, isLegacyTruncatedDesc, makePlan,
-  MODE_LABEL, planCard, planSensitiveNotes, STEP_DESC_LIMIT,
+  checkCountLabel, checkSummary, checkTypeLabel, checkTypeNote, commandRunnerNote, commandsFrom, formatDuration,
+  isLegacyTruncatedDesc, makePlan, MODE_LABEL, planCard, planSensitiveNotes, STEP_DESC_LIMIT,
 } from './planner.mjs';
 import { getVersionInfo, versionLines } from './version.mjs';
 import { matchGitCandidates, realityLines, scanTaskReality } from './reality.mjs';
@@ -1432,19 +1432,45 @@ function sharesFiles(a, b) {
   return (b || []).some((p) => left.has(normFile(p)));
 }
 
+/** 用户动作备注的统一展示：没有就明写（无备注），超长截断并标明，绝不让 AI 猜。 */
+export function userNoteText(note, max = 200) {
+  const text = String(note ?? '').trim();
+  if (!text) return '（无备注）';
+  return text.length > max ? `${text.slice(0, max)}…（已截断）` : text;
+}
+
 /**
  * 把一步变灰并做级联（B+C）：
  *  - B：同文件的其他已收口步骤一起灰（它们依赖同一处改动）；
  *  - C：依赖这些文件的检查结果清掉，必须重跑。
  * 调用方负责 saveState/审计（reopen 与 rework 共用，避免两次读写打架）。
  */
-function applyReopen(state, plan, task, { reason, actor, cascade = true }) {
+function applyReopen(state, plan, task, { reason, actor, cascade = true, cascadeSteps = null }) {
   const now = new Date().toISOString();
   markReopened(task, { reason, actor, now });
   const affectedFiles = [...new Set((task.intendedFiles || []).map(normFile))];
   const cascaded = [];
-  if (cascade) {
+  const explicit = Array.isArray(cascadeSteps) && cascadeSteps.length
+    ? new Set(cascadeSteps.map((id) => String(id || '').trim().toUpperCase()).filter(Boolean))
+    : null;
+  if (explicit) {
+    /* 显式指定要一起退回的步骤：不再按文件自动扩散，AI 说退哪几步就退哪几步。 */
+    explicit.delete(task.id);
     for (const other of plan.tasks || []) {
+      if (other.superseded || !explicit.has(other.id)) continue;
+      if (!other.done && !other.skipped) continue;
+      markReopened(other, { reason: `指定退回（${task.id} 重开）`, actor, now, cascadeFrom: task.id });
+      cascaded.push(other.id);
+    }
+  } else if (cascade) {
+    /*
+     * 默认连带只退灰排在被重开步骤之后的同文件步骤：排在前面的 A1 早就按当时文件做完，
+     * 重开后面的 A2 不该把 A1 反向拖灰（PF-11）。需要连带前面的步骤时用 cascadeSteps 显式指定。
+     */
+    const order = plan.tasks || [];
+    const at = order.indexOf(task);
+    const candidates = at >= 0 ? order.slice(at + 1) : order;
+    for (const other of candidates) {
       if (other.id === task.id || other.superseded) continue;
       if (!other.done && !other.skipped) continue;
       if (!sharesFiles(affectedFiles, other.intendedFiles)) continue;
@@ -1496,9 +1522,18 @@ export function reopenTask(root, taskId, note = '', opts = {}) {
   const task = plan.tasks.find((t) => t.id === String(taskId || '').toUpperCase());
   if (!task) throw new Error(`没有子任务 ${taskId}：pf status 看清单`);
   if (!task.done && !task.skipped) throw new Error(`${task.id} 还没有收口，不需要重开`);
+  const cascadeSteps = Array.isArray(opts.cascadeSteps) ? opts.cascadeSteps : null;
+  if (cascadeSteps && cascadeSteps.length) {
+    const missing = cascadeSteps
+      .map((id) => String(id || '').trim().toUpperCase())
+      .filter((id) => id && id !== task.id && !(plan.tasks || []).some((t) => t.id === id));
+    if (missing.length) throw new Error(`cascade_steps 里有不存在的步骤：${missing.join('、')}（可用 ${plan.tasks.map((t) => t.id).join('、')}）`);
+  }
   const phaseBefore = state.phase;
   const reasonBefore = state.reason;
-  const result = applyReopen(state, plan, task, { reason: String(note || ''), actor, cascade: opts.cascade !== false });
+  const result = applyReopen(state, plan, task, {
+    reason: String(note || ''), actor, cascade: opts.cascade !== false, cascadeSteps,
+  });
   /* 排队计划的重开只改计划自身，不能把当前活动计划的阶段/原因推走。 */
   if (queued) { state.phase = phaseBefore; state.reason = reasonBefore; }
   pushHistory(state, 'Plan', `${queued ? `排队计划 ${plan.id} · ` : ''}${task.id} 被${actor === 'human' ? '用户' : 'AI'}重开${note ? `：${note}` : ''}`
@@ -1929,6 +1964,7 @@ export function raiseDecision(root, opts = {}) {
    * 仍保留参数兼容，但只作为问题附注（由调用方写进 message）。 */
   const options = normalizeRaiseOptions(opts.options);
   const d = makeDecision(state, 'ask', message, opts.taskId ? String(opts.taskId) : '', { options });
+  if (opts.multiSelect === true) d.multiSelect = true;
   saveState(root, state);
   audit(root, { action: 'decision.raise', decision: d.id, plan: state.plan ? state.plan.id : null, options: options.length });
   return d;
@@ -2191,19 +2227,45 @@ export function decide(root, id, choice, opts = {}) {
   }
   if (target.choice) throw new Error(`决策 ${target.id} 已处理：${target.choice}；pf status 看当前待决问题`);
   const options = target.options || [];
-  const idx = resolveChoice(choice, options);
-  if (idx < 0) {
-    const list = options.map((o, i) => `${letter(i)}. ${o.label}`).join(' / ');
-    throw new Error(`无法识别选项 ${JSON.stringify(choice)}：必须明确给一个（${list}）；用字母、序号、选项 key 或完整标签`);
+  const note = String(opts.note || '').slice(0, 2000);
+  const rawChoices = Array.isArray(choice) ? choice : [choice];
+  const emptyChoice = rawChoices.length === 1 && (rawChoices[0] === null || rawChoices[0] === undefined || rawChoices[0] === '');
+  /* ask 的卡片允许只填文字不点选项：记成自定义回答，不能吞掉用户的原话。 */
+  if (emptyChoice) {
+    if (target.kind !== 'ask' || !note.trim()) {
+      throw new Error('决策必须明确给一个选项；只有 ask 类决策允许只填自定义回答');
+    }
+    target.choice = '（自定义回答）';
+    target.choiceKey = 'custom';
+    target.choiceKeys = [];
+    target.note = note.trim();
+    target.decidedAt = new Date().toISOString();
+    if (!state.halted && state.phase !== 'AwaitAcceptance') pushHistory(state, 'Act', `决策 ${target.id} → 自定义回答（备注：${target.note}）`);
+    if (!state.halted) state.reason = '';
+    saveState(root, state);
+    audit(root, {
+      action: 'decision', decision: target.id, kind: target.kind, choiceKey: target.choiceKey,
+      task: target.taskId || null, plan: state.plan ? state.plan.id : null, actor, note: target.note || null,
+    });
+    return target;
   }
-  const opt = options[idx];
+  const idxs = rawChoices.map((item) => resolveChoice(item, options));
+  const bad = idxs.findIndex((idx) => idx < 0);
+  if (bad >= 0) {
+    const list = options.map((o, i) => `${letter(i)}. ${o.label}`).join(' / ');
+    throw new Error(`无法识别选项 ${JSON.stringify(rawChoices[bad])}：必须明确给一个（${list}）；用字母、序号、选项 key 或完整标签`);
+  }
+  if (idxs.length > 1 && target.kind !== 'ask') throw new Error('这个决策只能选一个选项');
+  const picked = idxs.map((idx) => options[idx]);
+  const opt = picked[0];
   applyEffect(root, state, target, opt.key, actor);
-  target.choice = `${letter(idx)}. ${opt.label}`;
-  target.choiceKey = opt.key;
-  target.note = String(opts.note || '').slice(0, 2000);
+  target.choice = picked.map((item, n) => `${letter(idxs[n])}. ${item.label}`).join('；');
+  target.choiceKey = picked.map((item) => item.key).join(',');
+  target.choiceKeys = picked.map((item) => item.key);
+  target.note = note;
   target.decidedAt = new Date().toISOString();
   // “接受未通过的检查”会把阶段推到 AwaitAcceptance，不要再被 Act 覆盖。
-  if (!state.halted && state.phase !== 'AwaitAcceptance') pushHistory(state, 'Act', `决策 ${target.id} → ${opt.label}${target.note ? `（备注：${target.note}）` : ''}`);
+  if (!state.halted && state.phase !== 'AwaitAcceptance') pushHistory(state, 'Act', `决策 ${target.id} → ${picked.map((item) => item.label).join('、')}${target.note ? `（备注：${target.note}）` : ''}`);
   if (!state.halted) state.reason = '';
   saveState(root, state);
   audit(root, {
@@ -2394,7 +2456,7 @@ export function statusCard(root) {
   /* ④ 计划与现实（进度两栏 + 对表 + 子任务清单） */
   const userActions = (state.userActions || []).slice(-3);
   if (userActions.length) {
-    lines.push(`用户动作（最近）：${userActions.map((a) => `${a.action}${a.id ? ` ${a.id}` : ''} @${String(a.at || '').slice(11, 16)}`).join('；')}`);
+    lines.push(`用户动作（最近）：${userActions.map((a) => `${a.action}${a.id ? ` ${a.id}` : ''}（${userNoteText(a.note)}） @${String(a.at || '').slice(11, 16)}`).join('；')}`);
   }
   if (plan) {
     lines.push(`领域 ${plan.domain} · ${MODE_LABEL[plan.mode] || plan.mode}`);
@@ -2404,6 +2466,9 @@ export function statusCard(root) {
       ? `目标风险：${risk}${hitText ? `（命中 ${hitText}）` : ''}`
       : '目标风险：未评估');
     lines.push(`预算：步 ${state.budget.usedSteps || 0}/${plan.budget.steps} · 写 ${state.budget.usedWrites || 0}/${plan.budget.writes} · 重试 ${state.budget.usedRetries || 0}/${plan.budget.retries}`);
+    if (plan.approveNote) lines.push(`批准备注：${plan.approveNote}`);
+    if (plan.acceptNote) lines.push(`验收备注：${plan.acceptNote}`);
+    if (plan.rejectNote) lines.push(`退回意见：${plan.rejectNote}`);
     lines.push(...progressLines(state, plan, { budget: false }));
     /* 脏文件数每次现测（不读批准时快照，避免报 0 而实际一堆脏）。 */
     const freshGit = plan.branch ? gitBranchInfo(root) : null;
@@ -2441,6 +2506,7 @@ export function statusCard(root) {
     lines.push(...checkLines(plan));
     const timing = checkTimingLine(plan.checkResults);
     if (timing) lines.push(`  ${timing}`);
+    if ((plan.checks || []).length) lines.push(`  ${commandRunnerNote()}`);
   }
 
   /* ⑥ 本次改了什么 */

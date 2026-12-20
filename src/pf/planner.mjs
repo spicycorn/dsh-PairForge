@@ -30,6 +30,18 @@ export function commandsFrom(root, settings = {}) {
 }
 
 /**
+ * 判据命令实际由插件用系统 shell（Node spawnSync shell:true）执行，而不是按调用它的
+ * pwsh/cmd 语法再套一层。自测带引号的判据必须走 pairforge check --preflight，否则
+ * 手工复刻的 shell 引号会先炸，造成“判据写坏了”的假象（PF-12）。
+ */
+export function commandRunnerNote() {
+  const shell = process.platform === 'win32'
+    ? (process.env.ComSpec || 'cmd.exe')
+    : '/bin/sh';
+  return `判据命令由插件以系统 shell 执行（${shell}，shell:true；输出重定向到 .pairforge/last-run.log）；自测请用 pairforge check --preflight，不要用 pwsh/cmd 手工复刻引号。`;
+}
+
+/**
  * 各模式的默认预算。
  * 门禁类项目"骨架 + N 道门禁 + 应用本体"动辄上百次写入，
  * 默认预算必须够一次完整的门禁型任务，否则第一个子任务内就触顶。
@@ -684,7 +696,32 @@ export function validateSelfCheck(input) {
     ['counter', '反例（怎么证明判据能变红）'],
     ['acceptance', '验收方式（人怎么一眼判断对错）'],
   ];
-  const source = input && typeof input === 'object' ? input : {};
+  /*
+   * 字符串入参曾经被当成“四项全缺”，把“JSON 被内嵌 ASCII 双引号截断”误报成
+   * “参数没传”，让 AI 往错误方向排查（PF-10）。合法 JSON 字符串照常接受；
+   * 解析失败必须明确说不是合法 JSON，与缺项分开。
+   */
+  let source = input;
+  if (typeof input === 'string') {
+    const text = input.trim();
+    if (!text) {
+      throw new Error('self_check 是空字符串：需要四项对象 { boundary, failure, counter, acceptance }。');
+    }
+    try {
+      source = JSON.parse(text);
+    } catch (error) {
+      throw new Error(`self_check 不是合法 JSON：${String((error && error.message) || error)}。\n`
+        + '如果正文里含 ASCII 双引号（"），请先在 JSON 里转义成 \\"，或改用「」等全角引号；'
+        + '也可以直接传对象 { boundary, failure, counter, acceptance }。');
+    }
+    if (!source || typeof source !== 'object' || Array.isArray(source)) {
+      throw new Error('self_check 字符串解析后不是对象：需要 { boundary, failure, counter, acceptance } 四项。');
+    }
+  } else if (input === undefined || input === null) {
+    source = {};
+  } else if (typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error(`self_check 必须是对象（收到 ${Array.isArray(input) ? '数组' : typeof input}）：需要 boundary / failure / counter / acceptance 四项。`);
+  }
   const problems = [];
   const out = {};
   for (const [key, label] of spec) {
