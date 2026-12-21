@@ -774,14 +774,14 @@ export function runPlan(root, opts = {}) {
    * 它不作为门禁：不改 plan.status、不设 check-failed、不为它暂停（旧行为会在这里停人等决定，
    * 等于拿"交付完成后的尺子"量"开工之前"）。
    *
-   * 两种用法：
-   *  - 首次 run 自动预检一次，然后继续执行（"开工前读数"）；
-   *  - 显式 preflight: true（pf run --preflight / DSH run preflight）只预检并立即返回：
-   *    不执行任务、不推进阶段、不产生决策。旧实现把两种用法混在一起，--preflight 会把计划真的执行掉。
+   * 只由显式 preflight: true（pf run --preflight / DSH run preflight）触发：
+   * 只预检并立即返回，不执行任务、不推进阶段、不产生决策。普通 run 不再自动跑预检——
+   * 验收判据可能包含整套构建/测试，用户批准后若先同步跑一轮预检，会把回复后的等待
+   * 拖到几十秒甚至几分钟，看起来像 run 卡死。需要开工前读数时显式调用 check/run --preflight。
    */
   const wantsPreflightOnly = opts.preflight === true;
   const planChecks = plan.checks || [];
-  const preflightDue = planChecks.length > 0 && (wantsPreflightOnly || !plan.preflight);
+  const preflightDue = planChecks.length > 0 && wantsPreflightOnly;
   if (preflightDue) {
     const preResults = planChecks.map((c) => evaluateCheck(root, c, ctx));
     const passedCount = preResults.filter((r) => r.passed).length;
@@ -791,6 +791,7 @@ export function runPlan(root, opts = {}) {
     };
     if (wantsPreflightOnly) {
       currentRunPreflightRan = true;
+      pushHistory(state, 'Observe', `预检（pre-flight）${checkCountLabel(passedCount, preResults.length, inconclusiveCount)}；不作为门禁`);
       audit(root, {
         action: 'plan.preflight', plan: plan.id, total: preResults.length, passed: passedCount,
         failed: preResults.filter((r) => !r.passed && !r.inconclusive).map((r) => r.id), inconclusive: inconclusiveCount, stage: 'requested',
@@ -1786,9 +1787,24 @@ export function supersedeTask(root, taskId, reason, opts = {}) {
   audit(root, { action: 'task.supersede', task: task.id, plan: plan.id, reason: why, actor: task.supersededBy });
   pushHistory(state, 'Plan', `${queued ? `排队计划 ${plan.id} · ` : ''}${task.id} 作废：${why}`);
   if (!queued && ['approved', 'check-failed'].includes(plan.status) && !state.halted) {
-    makeDecision(state, 'reapprove',
-      `步骤 ${task.id}「${task.title}」已被作废（${why}）。计划与批准时的版本不再一致——确认按新步骤继续，还是恢复批准版本？`,
-      task.id);
+    /*
+     * 同一计划的多次作废只升一张重批卡：多张同义卡会让 run 回答一张又弹一张，
+     * 看起来像“用户回复后卡住/备注收不到”。消息里列出全部已作废步骤，确认一次即可。
+     */
+    const supersededList = plan.tasks.filter((item) => item.superseded)
+      .map((item) => `${item.id}「${item.title}」（${item.supersedeReason || '原因未记录'}）`).join('、');
+    const message = `计划中 ${supersededList} 已被作废，计划与批准时的版本不再一致——确认按新步骤继续，还是恢复批准版本？`;
+    const existing = state.decisions.find((d) => d && !d.choice && d.kind === 'reapprove');
+    if (existing) {
+      if (existing.message !== message) existing.previousMessage = existing.message;
+      existing.taskId = '';
+      existing.message = message;
+      existing.refreshedAt = new Date().toISOString();
+      existing.refreshCount = (existing.refreshCount || 0) + 1;
+      pushHistory(state, 'AwaitHumanDecision', `${existing.id} 已合并新的作废步骤`);
+    } else {
+      makeDecision(state, 'reapprove', message, '');
+    }
   }
   saveState(root, state);
   return task;
@@ -2062,6 +2078,14 @@ function applyEffect(root, state, target, key, actor = 'human') {
         state.plan.approvedSteps = stepIdentities(state.plan.tasks);
         state.plan.approvedStepsHash = planStepHash(state.plan.tasks);
         state.plan.reapprovedAt = new Date().toISOString();
+        /* 旧状态里可能已有多张同义重批卡；一次确认要把它们一起收口，避免 run 再被同一件事卡住。 */
+        for (const d of state.decisions || []) {
+          if (d && d.id !== target.id && !d.choice && d.kind === 'reapprove') {
+            d.choice = '（随同重批确认关闭）';
+            d.choiceKey = 'confirm';
+            d.decidedAt = new Date().toISOString();
+          }
+        }
         mayComplete = true;
         audit(root, { action: 'plan.steps.reapprove', plan: state.plan.id, how: 'confirm' });
       }
@@ -2069,6 +2093,13 @@ function applyEffect(root, state, target, key, actor = 'human') {
     case 'reapprove:restore':
       if (state.plan) {
         restoreApprovedSteps(state.plan);
+        for (const d of state.decisions || []) {
+          if (d && d.id !== target.id && !d.choice && d.kind === 'reapprove') {
+            d.choice = '（随同重批恢复关闭）';
+            d.choiceKey = 'restore';
+            d.decidedAt = new Date().toISOString();
+          }
+        }
         audit(root, { action: 'plan.steps.reapprove', plan: state.plan.id, how: 'restore' });
       }
       break;

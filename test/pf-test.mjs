@@ -1672,13 +1672,15 @@ function assertToolDefinition(def) {
     checks: [1, 2, 3].map((i) => ({ file: `g${i}.txt`, contains: 'PASS' })),
   });
   approvePlan(dRun);
+  const preRun = runPlan(dRun, { preflight: true });
+  ok(preRun.preflightOnly === true && preRun.preflight && preRun.preflight.total === 3, '反馈2：显式 run --preflight 先做预检');
+  ok(preRun.preflight.passed < preRun.preflight.total, '反馈2：预检如实是红的（活儿还没干）');
   const outRun = runPlan(dRun);
   const sRun = loadState(dRun);
-  ok(outRun.preflight && outRun.preflight.total === 3, '反馈2：run 开工前先做预检');
-  ok(outRun.preflight.passed < outRun.preflight.total, '反馈2：预检如实是红的（活儿还没干）');
+  ok(outRun.preflightRan === false, '反馈2：普通 run 不再自动预检（批准后直接执行）');
   ok(sRun.history.some((h) => /预检（pre-flight）通过 \d+ \/ 共 3 条；不作为门禁/.test(h.note || '')), '反馈2：历史里写明"不作为门禁"');
   ok(sRun.plan.status === 'check-failed', '反馈2：判红的是子任务之后的终检，不是预检');
-  ok(outRun.preflight.at < (sRun.plan.checkResults[0].at), '反馈2：预检先于终检（时序对）');
+  ok(preRun.preflight.at < (sRun.plan.checkResults[0].at), '反馈2：预检先于终检（时序对）');
   const stalePre = sRun.decisions.find((x) => x.kind === 'checks' && /预检/.test(x.message || ''));
   ok(!stalePre, '反馈2：没有任何决策卡是拿预检结果做的');
   const dRunCli = tmp('f2-cli-run');
@@ -1688,7 +1690,7 @@ function assertToolDefinition(def) {
   });
   approvePlan(dRunCli);
   const rRun = runCli('run', dRunCli);
-  ok(/预检（pre-flight，开工前读数，不作为门禁）/.test(rRun.text), '反馈2：CLI run 把开工前的检查标成预检', rRun.text.slice(0, 400));
+  ok(!/预检（pre-flight/.test(rRun.text), '反馈2：CLI run 不再自动跑预检', rRun.text.slice(0, 400));
   ok(rRun.status === 2 || rRun.status === 0, '反馈2：CLI run 以暂停(2)/完成(0)结束', `status=${rRun.status}`);
 }
 
@@ -2567,7 +2569,9 @@ function assertToolDefinition(def) {
     });
     approvePlan(d);
     const first = runPlan(d);
-    ok(first.preflightRan === true, 'F7：首次 run 标明预检已跑');
+    ok(first.preflightRan === false && !loadState(d).plan.preflight, 'F7：普通 run 不再自动跑预检');
+    const pre = runPlan(d, { preflight: true });
+    ok(pre.preflightRan === true, 'F7：只有显式 preflight 才标预检已跑');
     markTaskDone(d, 'S1', '完成');
     /* 0.0.4：done 不再直接收口全计划（这里还剩 S2），第二次 run 仍不该冒充预检。 */
     const second = runPlan(d);
@@ -2889,24 +2893,33 @@ function assertToolDefinition(def) {
     try { reorderTasks(d, ['S2', 'S9']); } catch (e) { badOrder = e.message; }
     ok(/排列/.test(badOrder), 'F14：非法顺序被拒', badOrder);
   }
-  /* F15：系统保护层——破坏性动作打系统关键路径才拦，项目/临时目录不误拦。 */
+  /* F15：系统保护层——只全面保护 C:\Windows（盘根/清盘级命令保留最小防线），其它目录不误拦。 */
   {
     const cwd = process.cwd();
     const blocked = (command) => !!systemRisk('pwsh', { command }, { cwd });
     const allowed = (command) => systemRisk('pwsh', { command }, { cwd }) === null;
     ok(blocked('del C:\\Windows\\System32\\kernel32.dll'), 'F15：删 System32 被拦');
-    ok(blocked('Remove-Item C:\\Program Files\\App -Recurse'), 'F15：删 Program Files 被拦');
+    ok(blocked('Remove-Item C:\\Windows -Recurse'), 'F15：删 C:\\Windows 全树被拦');
+    ok(blocked('Remove-Item "\\\\?\\C:\\Windows\\System32\\x" -Recurse'), 'F15：扩展路径前缀指向 C:\\Windows 仍被拦');
     ok(blocked('rd /s /q C:\\'), 'F15：删盘根被拦');
     ok(blocked('bcdedit /set {default} safeboot minimal'), 'F15：改引导被拦');
     ok(blocked('format C: /q'), 'F15：格式化被拦');
-    ok(blocked('powershell -EncodedCommand ZABlAGwA'), 'F15：编码执行被拦（无法确认目标）');
     ok(blocked('cd C:\\Windows && del x.dll'), 'F15：cd 进系统目录后相对删除被拦');
+    ok(blocked('Get-Content C:\\Users\\me\\a.txt; format C: /q'), 'F15：只读前缀夹带格式化仍被拦');
+    ok(blocked('cmd /c "format C: /q"'), 'F15：cmd 包装的格式化仍被拦');
+    ok(allowed('Remove-Item C:\\Program Files\\App -Recurse'), 'F15：Program Files 不再被误拦');
+    ok(allowed('Remove-Item C:\\ProgramData\\App -Recurse'), 'F15：ProgramData 不再被误拦');
+    ok(allowed('Remove-Item C:\\Users\\me\\tmp.txt'), 'F15：用户目录普通删除放行');
+    ok(allowed('Select-String -Path C:\\Users\\me\\a.txt -Pattern "diskpart"'), 'F15：只读检索提到系统命令字样不误拦');
+    ok(allowed('powershell -EncodedCommand ZABlAGwA'), 'F15：不再把编码执行一刀切拦下');
     ok(allowed('del %TEMP%\\x.txt'), 'F15：删临时文件放行');
     ok(allowed('Remove-Item .\\dist -Recurse'), 'F15：删项目内 dist 放行');
     ok(allowed('Move-Item .\\a .\\b'), 'F15：移动项目内文件放行');
     ok(allowed('Get-Content C:\\Windows\\win.ini'), 'F15：读系统文件放行（只读）');
     ok(allowed('Remove-Item C:\\Windows\\Temp\\x.log'), 'F15：系统临时目录放行');
     ok(allowed('node tools/run-all.mjs'), 'F15：跑项目脚本放行');
+    ok(allowed('Get-Content .\\log.txt | Select-String "format C:"'), 'F15：只读管道提到命令字样不误拦');
+    ok(allowed('Get-Content .\\a.txt | Format-Table'), 'F15：PowerShell Format-Table 不被当成格式化命令');
   /* F75：只读脚本判定——"$x = …；foreach (…){ Get-ChildItem }" 这类纯只读脚本不许被当成写操作拦掉。
    * 0.1.2 测评 P1-3 后：`$()`/反引号改递归判定（全只读才放行），结构关键字只剥骨架不直接放行；
    * iex 仍是硬拒绝；git tag 只放 -l/--list。 */
@@ -3024,6 +3037,8 @@ function assertToolDefinition(def) {
     /* 归档历史（planHistory.total>=1）在真机实测已验：.pairforge/plans/*.json 能被读出；
      * 这里不重复造归档夹具（acceptPlan 要求步骤全完成，夹具成本高且会掩盖重点）。 */
     ok(!!systemRisk('write', { file: 'C:\\Windows\\x.txt' }, { cwd, files: ['C:\\Windows\\x.txt'] }), 'F15：写系统路径被拦');
+    ok(systemRisk('write', { file: 'C:\\Program Files\\App\\x.txt' }, { cwd, files: ['C:\\Program Files\\App\\x.txt'] }) === null,
+      'F15：写 Program Files 不再被误拦');
     ok(systemRisk('write', { file: 'C:\\Users\\me\\proj\\x.txt' }, { cwd, files: ['C:\\Users\\me\\proj\\x.txt'] }) === null, 'F15：写普通路径放行');
   }
   }
@@ -5938,6 +5953,179 @@ function assertToolDefinition(def) {
       try { assertSchemaSubset(schema); } catch (error) { schemaErr = String(error.message); }
       ok(!schemaErr, 'G2-9：self_check oneOf schema 仍在 DSH 支持的子集内', schemaErr);
     }
+  }
+
+  /* ---------- G3 组（方案 C 地图）：卡片数据 + 渲染门禁 ---------- */
+  {
+    const d = tmp('g3-map-cards');
+    fs.mkdirSync(path.join(d, 'src', 'core'), { recursive: true });
+    fs.mkdirSync(path.join(d, 'src', 'ui'), { recursive: true });
+    fs.writeFileSync(path.join(d, 'src', 'core', 'engine.mjs'), '/* 引擎：跑步骤 */\nexport const a = 1;');
+    fs.writeFileSync(path.join(d, 'src', 'ui', 'panel.mjs'), "import { a } from '../core/engine.mjs';\nexport const b = 2;");
+    fs.writeFileSync(path.join(d, 'README.md'), '# 指南\n\n说明文档。');
+    fs.writeFileSync(path.join(d, 'package.json'), '{"name":"g3"}');
+    saveExplain(d, {
+      capabilities: [
+        { id: 'cap-core', name: '核心引擎', plain: '负责核心步骤', terms: [{ term: '引擎', means: '执行入口' }], files: ['src/core/engine.mjs'], group: '核心' },
+        { id: 'cap-ui', name: '界面面板', plain: '展示面板', files: ['src/ui/panel.mjs'], group: '界面' },
+      ],
+      dirNotes: { 'src/core': '核心目录' },
+    });
+    const snapshot = panelData(d);
+    const cards = snapshot.explain && snapshot.explain.cards;
+    ok(cards && Array.isArray(cards.files) && cards.files.length >= 4,
+      'G3：面板带卡片地图文件数据（含文档/配置）', JSON.stringify(cards && cards.stats));
+    const engine = cards && cards.files.find((file) => file.path === 'src/core/engine.mjs');
+    const panelFile = cards && cards.files.find((file) => file.path === 'src/ui/panel.mjs');
+    const readme = cards && cards.files.find((file) => file.path === 'README.md');
+    const pkg = cards && cards.files.find((file) => file.path === 'package.json');
+    ok(engine && engine.kindLabel === '代码' && engine.dir === 'src/core'
+      && engine.caps.some((cap) => cap.name === '核心引擎') && engine.status === 'pending',
+      'G3：卡片文件带目录/类型/归属/状态', JSON.stringify(engine));
+    ok(panelFile && panelFile.importsOut.includes('src/core/engine.mjs'),
+      'G3：卡片文件带真实 import 依赖', JSON.stringify(panelFile && panelFile.importsOut));
+    ok(readme && readme.kindLabel === '文档' && pkg && pkg.kindLabel === '配置',
+      'G3：文档与配置也进入卡片地图', JSON.stringify([readme && readme.kindLabel, pkg && pkg.kindLabel]));
+    ok(cards && cards.stats.unowned >= 2 && cards.dirs.some((dir) => dir.path === 'src/core'),
+      'G3：未归属文件与目录解释可统计', JSON.stringify(cards && cards.stats));
+
+    const cliSrc = fs.readFileSync(path.join(ROOT, 'client.js'), 'utf8');
+    let clientModule = null;
+    const React = {
+      createElement: (type, props, ...children) => ({ type, props: { ...(props || {}), children: children.flat() } }),
+      useState: (initial) => [typeof initial === 'function' ? initial() : initial, () => {}],
+      useEffect: () => {},
+      useMemo: (fn) => fn(),
+      useRef: (value) => ({ current: value }),
+      useCallback: (fn) => fn,
+      Fragment: 'Fragment',
+    };
+    const saved = {};
+    const sandbox = {
+      window: {
+        __ModuleLoader__: { load: (definition) => { clientModule = definition.factory(() => React); } },
+        localStorage: { getItem: (key) => (key in saved ? saved[key] : null), setItem: (key, value) => { saved[key] = value; } },
+        location: { pathname: '', search: '' },
+        setInterval: () => 0,
+        clearInterval: () => {},
+      },
+      document: undefined,
+      console,
+      fetch: async () => ({ ok: false, json: async () => ({}) }),
+      setTimeout,
+      clearTimeout,
+    };
+    vm.runInNewContext(cliSrc, sandbox, { filename: 'client.js' });
+    const MindMap = clientModule && clientModule.__components && clientModule.__components.MindMap;
+    ok(typeof MindMap === 'function', 'G3：客户端暴露 MindMap 渲染级自测钩子');
+    const collect = (node) => {
+      if (node === null || node === undefined || node === false || node === true) return [];
+      if (Array.isArray(node)) return node.flatMap(collect);
+      if (typeof node === 'string' || typeof node === 'number') return [{ type: '#text', text: String(node), children: [] }];
+      if (!node || typeof node !== 'object' || !node.type) return [];
+      if (typeof node.type === 'function') return collect(node.type(node.props || {}));
+      const children = collect((node.props || {}).children);
+      return [{ type: node.type, text: '', children, props: node.props || {} }, ...children];
+    };
+    const textOf = (node) => (node.type === '#text' ? node.text : (node.children || []).map(textOf).join(' '));
+    const render = (data) => {
+      if (typeof MindMap !== 'function') return [];
+      return collect(MindMap({ data, onAction: () => {} }));
+    };
+    const nodes = render(snapshot);
+    const text = nodes.map(textOf).join(' ');
+    ok(/项目地图/.test(text) && /核心引擎/.test(text) && /核心/.test(text),
+      'G3：功能视角渲染项目地图、分组和功能卡片', text.slice(0, 200));
+    ok(nodes.some((node) => node.type === 'input' && /搜索/.test(String((node.props || {}).placeholder || ''))),
+      'G3：默认地图带全局搜索输入框');
+    ok(['功能', '目录', '关系'].every((label) => nodes.some((node) => node.type === 'button' && textOf(node).trim() === label)),
+      'G3：功能/目录/关系三种视角入口都存在');
+    saved[`pf-map:${String(snapshot.root || '')}`] = JSON.stringify({ view: 'directory' });
+    const dirNodes = render(snapshot);
+    const dirText = dirNodes.map(textOf).join(' ');
+    ok(/src\/core/.test(dirText) && /README\.md/.test(dirText),
+      'G3：目录视角按文件夹折叠并显示文件', dirText.slice(0, 220));
+    saved[`pf-map:${String(snapshot.root || '')}`] = JSON.stringify({ view: 'relation' });
+    const relNodes = render(snapshot);
+    ok(relNodes.some((node) => node.type === 'svg'), 'G3：关系视角保留原 SVG 关系画布');
+    ok(/function MindMap/.test(cliSrc) && /h\(MindMap/.test(cliSrc) && /function RelationCanvas/.test(cliSrc)
+      && !/MapView|GraphView|ColumnView|ProjectView|TreeView/.test(cliSrc),
+      'G3：新卡片地图不引入旧组件禁名，旧画布保留为 RelationCanvas');
+  }
+
+  /* ---------- G4 组（run 卡住/备注丢失）：重批卡合并与备注回显 ---------- */
+  {
+    const d = tmp('g4-reapprove-merge');
+    createPlan(d, '重批合并', {
+      steps: [
+        { title: '步骤一', files: ['a.txt'], tool: 'repo.write_file', args: { file: 'a.txt', content: '1' } },
+        { title: '步骤二', files: ['b.txt'], tool: 'repo.write_file', args: { file: 'b.txt', content: '2' } },
+        { title: '步骤三', files: ['c.txt'], tool: 'repo.write_file', args: { file: 'c.txt', content: '3' } },
+      ],
+    });
+    approvePlan(d);
+    supersedeTask(d, 'S1', '不用了');
+    supersedeTask(d, 'S2', '也不用');
+    const pendingReapprove = loadState(d).decisions.filter((item) => !item.choice && item.kind === 'reapprove');
+    ok(pendingReapprove.length === 1
+      && /S1/.test(pendingReapprove[0].message || '') && /S2/.test(pendingReapprove[0].message || ''),
+      'G4：多次作废只保留一张重批卡，并在消息里列出全部步骤',
+      JSON.stringify(pendingReapprove.map((item) => ({ id: item.id, message: item.message }))));
+    decide(d, pendingReapprove[0].id, 'confirm', { actor: 'human' });
+    ok(loadState(d).decisions.filter((item) => !item.choice && item.kind === 'reapprove').length === 0,
+      'G4：确认重批后没有残留的同义重批卡');
+    /* 旧状态里已经存在多张同义重批卡时，回答其中一张也要把其它几张一起收口。 */
+    const dOld = tmp('g4-old-reapprove');
+    createPlan(dOld, '旧重批卡', { steps: [{ title: '一步', files: ['a.txt'] }, { title: '二步', files: ['b.txt'] }] });
+    approvePlan(dOld);
+    supersedeTask(dOld, 'S1', '旧状态一');
+    const oldState = loadState(dOld);
+    const firstReapprove = oldState.decisions.find((item) => !item.choice && item.kind === 'reapprove');
+    oldState.decisions.push({ ...firstReapprove, id: 'D-OLD', taskId: 'S2', message: '旧的重复重批卡', choice: null, choiceKey: '' });
+    saveState(dOld, oldState);
+    decide(dOld, firstReapprove.id, 'confirm', { actor: 'human' });
+    ok(loadState(dOld).decisions.filter((item) => !item.choice && item.kind === 'reapprove').length === 0,
+      'G4：旧状态的多张重批卡回答一张后全部关闭');
+
+    /* run 批准卡的备注要进入最终回执，不能因为后面继续执行/验收而丢掉。 */
+    const dRun = tmp('g4-run-note');
+    createPlan(dRun, '备注回执', { file: 'out.txt', content: 'ok' });
+    const mod = await import(pathToFileURL(path.join(ROOT, 'index.js')).href);
+    let tool = null;
+    const askLog = [];
+    const fakeQuestions = {
+      ask: async (request) => {
+        const main = request.questions[0];
+        askLog.push(main.id);
+        if (main.id === 'pairforge-plan-approval') {
+          return {
+            answers: [
+              { id: main.id, selected: ['批准开始'] },
+              { id: `${main.id}-note`, selected: [], custom: '请先冒烟再继续' },
+            ],
+          };
+        }
+        return { answers: [{ id: main.id, selected: ['验收通过'] }] };
+      },
+    };
+    mod.apply({
+      tools: { register: (definition) => { tool = definition; return () => {}; }, guard: () => () => {} },
+      effect: (fn) => fn(),
+      get: (key) => (key === 'userQuestions' ? fakeQuestions : undefined),
+    });
+    const out = await tool.execute({ action: 'run', root: dRun }, { agent: { id: 'session-g4-note' } });
+    ok(askLog.includes('pairforge-plan-approval')
+      && /请先冒烟再继续/.test(String(out.text))
+      && /用户备注：计划批准：请先冒烟再继续/.test(String(out.text)),
+      'G4：run 批准卡备注写入最终回执（即使后面继续执行）',
+      JSON.stringify({ askLog, text: String(out.text).slice(0, 260) }));
+    const dManual = tmp('g4-run-note-manual');
+    createPlan(dManual, '备注回执人工步', { steps: [{ title: '人工步骤', files: ['a.txt'] }] });
+    const outManual = await tool.execute({ action: 'run', root: dManual }, { agent: { id: 'session-g4-note-manual' } });
+    ok(/用户备注：计划批准：请先冒烟再继续/.test(String(outManual.text))
+      && /AwaitManualWork/.test(String(outManual.text)),
+      'G4：批准后立即停在人工步时备注也进入回执',
+      JSON.stringify({ text: String(outManual.text).slice(0, 260) }));
   }
 
   /* ---------- G 组（防"改坏了还全绿"）：每个源文件必须过语法检查 ---------- */

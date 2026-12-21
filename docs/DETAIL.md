@@ -43,7 +43,7 @@
 
 - 插件面板注册在对话视图，页签为**计划 / 地图 / 设置**。
 - 计划页提供当前计划、排队计划、暂停/继续/终止、编辑与历史；审批/验收/提问不在插件面板里重复实现，统一走 DSH 原生卡。
-- 地图页显示文件 ↔ 功能关系；设置页提供功能说明、约束和选项。
+- 地图页默认是方案 C「混合卡片工作台」：按功能域折叠卡片、按目录折叠卡片、全局搜索、关注区筛选（未归属/漂移/本次改动/缺说明/检查未过）、右侧详情面板；旧 SVG 思维导图保留为「关系」视角入口，只按需查看。
 - DSH 输入框上方有并行进度条；进度每完成一步实时落盘。
 - 面板路由：`/pairforge/panel/data`、`/pairforge/panel/action`、`/pairforge/panel/events`；动作需要进程 token。
 
@@ -56,7 +56,7 @@
 
 ## 7. 安全与边界
 
-- 系统关键路径（Windows、Program Files、ProgramData、系统盘根、引导、服务/防护配置等）由 `systemRisk` 保护；项目/临时目录的普通操作交给 DSH 沙箱。
+- `systemRisk` 只保护 `C:\Windows` 全树（`C:\Windows\Temp` 例外）与盘根/清盘级不可逆命令（格式化、改引导、擦除磁盘等）；`Program Files`、`ProgramData`、用户目录、项目/临时目录的普通操作交给 DSH 沙箱与系统权限。
 - 插件账本本体（`state.json`、`audit.jsonl`、`graph.json`、`panel-ui.json`、`roots.json`、`plans/`、`checkpoints/` 等）不由 AI 直接写；输入文件放 `.pairforge/` 下的非账本路径。
 - 0.1.5 起不再按计划声明的文件范围硬拦；声明文件用于影响评估与验收。
 - 不自动发布、不远程登录、不写生产；`git push` 等远程写操作由守卫拒绝。

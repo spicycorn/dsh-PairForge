@@ -17,7 +17,7 @@ import { scanTaskReality } from './reality.mjs';
 import { buildMap } from './map.mjs';
 import { capabilitiesForFile, explainImpact, explainStale, loadExplain, planTouchedFiles } from './explain.mjs';
 import { isLegacyTruncatedDesc } from './planner.mjs';
-import { buildCapabilityTree, buildExplainGraphCached, buildFileIndex, buildMindTree, buildProjectTree, diffFileIndex } from './graph.mjs';
+import { buildCapabilityTree, buildCardFiles, buildExplainGraphCached, buildFileIndex, buildMindTree, buildProjectTree, diffFileIndex } from './graph.mjs';
 
 /* ---------- 用户约束 ---------- */
 
@@ -394,6 +394,7 @@ function computePanelData(root) {
     graph: buildExplainGraphCached(root, explainData),
     log: (explainData.log || []).slice(-8).reverse(),
   };
+  explainPayload.cards = buildCardFiles(root, explainData, plan, explainPayload.graph && explainPayload.graph.catalog);
 
   return {
     at: new Date().toISOString(),

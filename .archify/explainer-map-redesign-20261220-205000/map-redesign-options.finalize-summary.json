@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "ok": true,
+  "command": "finalize",
+  "status": "pass",
+  "type": "explainer",
+  "quality": "showcase",
+  "specification": {
+    "path": "C:\\projects\\dsh_plugins\\dsh-PairForge\\.archify\\explainer-map-redesign-20261220-205000\\candidate.archify.md",
+    "sha256": "21963dd6ac46a92940c9ce51d88166534256b206f9539d9f71dc7677aace0ceb",
+    "bytes": 7359
+  },
+  "artifact": {
+    "path": "C:\\projects\\dsh_plugins\\dsh-PairForge\\.archify\\explainer-map-redesign-20261220-205000\\map-redesign-options.html",
+    "sha256": "0775c06db1f6d4770cc69b9ce9641ac8f8be09b76d386a9fa67e246b6c12019b",
+    "bytes": 1915544
+  },
+  "gates": {
+    "validate": "pass",
+    "deliver": "pass",
+    "check": "pass",
+    "browser-check": "not-run"
+  },
+  "diagnostics": [],
+  "diagnosticSummary": {
+    "total": 0,
+    "shown": 0,
+    "truncated": false
+  },
+  "evidence": {
+    "receipt": "C:\\projects\\dsh_plugins\\dsh-PairForge\\.archify\\explainer-map-redesign-20261220-205000\\map-redesign-options.finalize.json",
+    "summaryReceipt": "C:\\projects\\dsh_plugins\\dsh-PairForge\\.archify\\explainer-map-redesign-20261220-205000\\map-redesign-options.finalize-summary.json"
+  },
+  "visualReview": "not-requested",
+  "durationMs": 5067,
+  "browserCheck": {
+    "requested": false,
+    "ran": false
+  }
+}

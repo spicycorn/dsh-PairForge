@@ -1073,6 +1073,68 @@ export function buildCatalog(root, explain, graph) {
   return { folders: list, stats: { folders: list.length, files: list.reduce((n, folder) => n + folder.files.length, 0) } };
 }
 
+/**
+ * 卡片地图数据：项目里所有文件的扁平卡片视图（含文档、配置、资源；不只代码）。
+ * 功能视图 / 目录视图 / 搜索 / 关注区都读这一份；依赖只取真实 import（来自 catalog）。
+ */
+export function buildCardFiles(root, explain, plan, catalog = null) {
+  const all = scanAllFiles(root);
+  const tasks = (plan && plan.tasks) || [];
+  const currentId = plan && plan.current;
+  const caps = (explain && explain.capabilities) || [];
+  const fileNotes = (explain && explain.fileNotes) || {};
+  const dirNotes = (explain && explain.dirNotes) || {};
+  const catalogByPath = new Map();
+  for (const folder of ((catalog && catalog.folders) || [])) {
+    for (const file of folder.files || []) catalogByPath.set(normRel(file.path), file);
+  }
+  const statusOf = (rel) => {
+    const owners = tasks.filter((task) => (task.intendedFiles || []).some((file) => {
+      const target = normRel(file).replace(/\/*$/, '');
+      return rel === normRel(file) || rel.startsWith(`${target}/`);
+    }));
+    if (!owners.length) return 'pending';
+    if (owners.some((task) => task.id === currentId && !task.done && !task.skipped)) return 'current';
+    if (owners.some((task) => task.reopened)) return 'reopened';
+    if (owners.every((task) => task.done || task.skipped)) return (plan && plan.checksPassed === false ? 'fail' : 'done');
+    return 'pending';
+  };
+  const files = all.map((entry) => {
+    const rel = normRel(entry.path);
+    const dirRaw = path.posix.dirname(rel);
+    const dir = dirRaw === '.' ? '' : dirRaw;
+    const cat = catalogByPath.get(rel) || {};
+    const fileCaps = caps.filter((cap) => ownsFile(cap, rel)).map((cap) => ({ id: cap.id, name: cap.name, group: cap.group || '未分组' }));
+    const kind = kindOf(rel);
+    return {
+      path: rel,
+      name: rel.split('/').pop() || rel,
+      dir,
+      summary: summaryOf(root, rel, fileNotes),
+      kind,
+      kindLabel: FILE_KIND_LABEL[kind] || '代码',
+      status: statusOf(rel),
+      size: entry.size || 0,
+      caps: fileCaps,
+      importsOut: Array.isArray(cat.importsOut) ? cat.importsOut : [],
+      importsIn: Array.isArray(cat.importsIn) ? cat.importsIn : [],
+    };
+  });
+  const dirs = [...new Set(files.map((file) => file.dir).filter(Boolean))].sort()
+    .map((dir) => ({ path: dir, name: dir.split('/').pop() || dir, summary: String(dirNotes[dir] || ''), needsLabel: !String(dirNotes[dir] || '').trim() }));
+  return {
+    files,
+    dirs,
+    stats: {
+      files: files.length,
+      dirs: dirs.length,
+      caps: caps.length,
+      unowned: files.filter((file) => !file.caps.length).length,
+      unlabeled: files.filter((file) => !file.summary).length,
+    },
+  };
+}
+
 /* ---------- 三列分层布局：功能列 → 文件夹列 → 文件列（归属只连相邻列；真实依赖另画） ---------- */
 
 /**

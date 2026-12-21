@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "26b149e6-e6dd-4a76-9597-c4ca95d8ac87",
+  "status": "current",
+  "command": "deliver",
+  "type": "explainer",
+  "input": "C:\\projects\\dsh_plugins\\dsh-PairForge\\.archify\\explainer-map-redesign-20261220-205000\\candidate.archify.md",
+  "output": "C:\\projects\\dsh_plugins\\dsh-PairForge\\.archify\\explainer-map-redesign-20261220-205000\\map-redesign-options.html",
+  "specification": {
+    "sha256": "21963dd6ac46a92940c9ce51d88166534256b206f9539d9f71dc7677aace0ceb",
+    "bytes": 7359
+  },
+  "artifact": {
+    "sha256": "0775c06db1f6d4770cc69b9ce9641ac8f8be09b76d386a9fa67e246b6c12019b",
+    "bytes": 1915544
+  },
+  "explainer": {
+    "preparedSha256": "65bcde32e29488cc95488d2bc02fbd9fcb007c5933b027a7fc5a74b2f95f3f12",
+    "dependencies": [
+      {
+        "kind": "diagram-spec",
+        "id": "archify-philosophy",
+        "inline": true,
+        "sha256": "eca74dc452f40f821f9213140804937ec41c9d0d42f9c93eb241eac47c2760dc",
+        "bytes": 1217
+      },
+      {
+        "kind": "diagram-spec",
+        "id": "option-a-tree",
+        "inline": true,
+        "sha256": "f25e43a055c60e922c17beaecf34bf3895a0a9ca99d6bf1d0c02a7b97d01c60a",
+        "bytes": 900
+      },
+      {
+        "kind": "diagram-spec",
+        "id": "option-b-tree",
+        "inline": true,
+        "sha256": "55388a9f3f43497be691ee0f080138c437f94df5a48fb1bb839bd07864b8734f",
+        "bytes": 726
+      },
+      {
+        "kind": "diagram-spec",
+        "id": "option-c-tree",
+        "inline": true,
+        "sha256": "408c3756c868d149fc972a92cb5d6de8a2ef9b69fc5cdfe1194ee7aae1e49aee",
+        "bytes": 997
+      }
+    ]
+  }
+}

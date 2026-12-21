@@ -1979,7 +1979,7 @@ function warningText(list) {
 const PAIRFORGE_USAGE_PROMPT = [
   '本会话做工程任务时，用 pairforge 管流程，不要绕过它。',
   '- 只读操作（读文件、git status、查日志）随时可做，不受审批影响；改文件受插件管。',
-  '- 先 plan，人批准后 run。**计划建好后不要停在聊天里等用户再发“开始”：立即调用 run 发起 DSH 原生审批卡**；run 只出示申请，用户点批准后才执行。不要指向插件面板按钮。计划里声明的文件用于影响评估与验收，**插件不再按文件范围硬拦**（0.1.5 边界功能删除）；系统关键路径仍由插件保护，其余交给 DSH 沙箱。改到计划外要在回执里说明。',
+  '- 先 plan，人批准后 run。**计划建好后不要停在聊天里等用户再发“开始”：立即调用 run 发起 DSH 原生审批卡**；run 只出示申请，用户点批准后才执行。不要指向插件面板按钮。计划里声明的文件用于影响评估与验收，**插件不再按文件范围硬拦**（0.1.5 边界功能删除）；只全方位保护 C:/Windows 系统目录，其余交给 DSH 沙箱。改到计划外要在回执里说明。',
   '- **计划必须可审、可执行**：plan 时同时给 `plan_table`（每行「步骤 | 文件 | 改动内容 | 验收」，四列缺一不许提交）和 `self_check`（边界/失败模式/反例/验收四项，写空话会被逐项拒）。不声明 steps 时，计划表的每一行就是步骤（1:1 进队列）。',
   '- **先想清楚再动手**：plan 前把"改哪些文件、每块改什么、文件之间什么关系、边界在哪、怎么验收"一次想全，自检 1–2 轮再交计划；用 arch 声明文件与关系（进度地图按它长）。想清楚 ≠ 无限空转：两轮内收敛。',
   '- **不明确就问，不要猜**：需求有歧义、范围拿不准、验收标准没说清、有多种合理做法时——先用 ask 升决策卡或在对话里提问，拿到答复再 plan。**执行中需要核实任何事，直接用 ask 走 DSH 原生提问卡；不要暂停/停止计划或停在聊天里等确认**——暂停/停止会触发自动继续，反而浪费一轮对话。猜出来的计划被打回，比晚一步问贵得多。',
@@ -2477,7 +2477,7 @@ export function apply(ctx) {
 
   ctx.effect(() => ctx.tools.register({
     name: 'pairforge',
-    description: '有边界的 AI 软件工程助手：计划后用 run 申请批准、完成后立即 accept 申请验收、执行中核实用 ask 且不暂停计划；计划需用户批准，执行有预算与观测，验收检查全绿且用户验收后才算完成。AI 可用动作：init/status/plan/plan_edit/run/check/done/reopen/rework/rollback/checkpoints/plans/audit/budget/supersede/sync/ask/directive/graph/tools/takeover；approve/reject/decide 是用户专属（AI 调用会被拒）；accept 可由 AI 发起，但必须由用户在 DSH 原生验收审批卡点击确认。plan 时用 arch 声明文件与关系（先想清改哪些文件、每块改什么、彼此什么关系）；做错了用 reopen 标回未完成，设计不合理用 rework 改内容。done 是 AI 的进度义务：每完成一步立即标（用户也可用 CLI 覆盖）。空目录/无 git 项目先用 init 初始化。plan 的 steps 原样 1:1 进执行队列；**带 tool 的写类步骤一步只能写一个文件，人工/AI 步骤可挂多个文件**；没声明 files 的步骤会在卡上提示"无法自动对账"；run 的预检不作为门禁，终检才是门禁；预算触顶回执带进度，可用 budget 一次性设定；audit/checkpoints 带 export 可把过程证据导出成仓库内普通文件；插件外干完的活可用 sync 对表仓库写回进度；需要人拍板/核实事实用 ask 走 DSH 原生提问卡；不要暂停或停止计划；终检失败或任何决策点必须由插件直接弹原生卡，不准改写成聊天汇报或 A/B/C 选项；选“修好后重跑检查”后必须先查原因修复，再调用 check，不能自动重跑；用户聊天里给的约束用 directive 记录；待决期间工程文件会被停住（只读不受影响；`.pairforge/` 下的输入/暂存文件仍可写——图谱/计划的长清单先写那里再用 *_file 传入）；计划声明的文件只用于影响评估/验收，**插件不再按文件范围硬拦**（0.1.5 边界功能删除；系统关键路径仍保护，其余交给 DSH 沙箱）。**计划待批准是准备阶段**：可以先自己核对/完善计划、补图谱、改目标与步骤；**工程文件在开始前也不限制**（0.1.5 定稿；改了要说明、让用户批准前看 diff）。**带 plan_id 的动作必须命中目标计划**：执行类只认当前活动计划，rework/reopen/supersede/plan_edit 可指向排队计划；用户口述排队顺序时用 plans(plan_op=reorder, plan_order=[...]) 自己排好，不要删除重建。改计划目标用 plan_edit（会保留待批准态，随后立即 run 发起 DSH 审批卡，不要停在聊天里等开始）。长内容不要内联：写成项目内文件后用 plan_md / plan_file / graph_md / graph_file 传路径。未传 root 时按「本会话已绑 → 宿主会话目录 → 最近根」回退，找不到再报错要 root。',
+    description: '有边界的 AI 软件工程助手：计划后用 run 申请批准、完成后立即 accept 申请验收、执行中核实用 ask 且不暂停计划；计划需用户批准，执行有预算与观测，验收检查全绿且用户验收后才算完成。AI 可用动作：init/status/plan/plan_edit/run/check/done/reopen/rework/rollback/checkpoints/plans/audit/budget/supersede/sync/ask/directive/graph/tools/takeover；approve/reject/decide 是用户专属（AI 调用会被拒）；accept 可由 AI 发起，但必须由用户在 DSH 原生验收审批卡点击确认。plan 时用 arch 声明文件与关系（先想清改哪些文件、每块改什么、彼此什么关系）；做错了用 reopen 标回未完成，设计不合理用 rework 改内容。done 是 AI 的进度义务：每完成一步立即标（用户也可用 CLI 覆盖）。空目录/无 git 项目先用 init 初始化。plan 的 steps 原样 1:1 进执行队列；**带 tool 的写类步骤一步只能写一个文件，人工/AI 步骤可挂多个文件**；没声明 files 的步骤会在卡上提示"无法自动对账"；run 的预检不作为门禁，终检才是门禁；预算触顶回执带进度，可用 budget 一次性设定；audit/checkpoints 带 export 可把过程证据导出成仓库内普通文件；插件外干完的活可用 sync 对表仓库写回进度；需要人拍板/核实事实用 ask 走 DSH 原生提问卡；不要暂停或停止计划；终检失败或任何决策点必须由插件直接弹原生卡，不准改写成聊天汇报或 A/B/C 选项；选“修好后重跑检查”后必须先查原因修复，再调用 check，不能自动重跑；用户聊天里给的约束用 directive 记录；待决期间工程文件会被停住（只读不受影响；`.pairforge/` 下的输入/暂存文件仍可写——图谱/计划的长清单先写那里再用 *_file 传入）；计划声明的文件只用于影响评估/验收，**插件不再按文件范围硬拦**（0.1.5 边界功能删除；只全方位保护 C:/Windows 系统目录，其余交给 DSH 沙箱）。**计划待批准是准备阶段**：可以先自己核对/完善计划、补图谱、改目标与步骤；**工程文件在开始前也不限制**（0.1.5 定稿；改了要说明、让用户批准前看 diff）。**带 plan_id 的动作必须命中目标计划**：执行类只认当前活动计划，rework/reopen/supersede/plan_edit 可指向排队计划；用户口述排队顺序时用 plans(plan_op=reorder, plan_order=[...]) 自己排好，不要删除重建。改计划目标用 plan_edit（会保留待批准态，随后立即 run 发起 DSH 审批卡，不要停在聊天里等开始）。长内容不要内联：写成项目内文件后用 plan_md / plan_file / graph_md / graph_file 传路径。未传 root 时按「本会话已绑 → 宿主会话目录 → 最近根」回退，找不到再报错要 root。',
     parameters: {
       type: 'object',
       properties: {
@@ -2764,6 +2764,8 @@ export function apply(ctx) {
           return result([planCard(plan), nag, statusLine].filter(Boolean).join('\n'), { plan, root, version: getVersionInfo().version, question: questionForState(root) });
         }
         case 'run': {
+          const runNotes = [];
+          const runNotesLine = () => (runNotes.length ? `用户备注：${runNotes.join('；')}` : '');
           const retryState = loadState(root);
           if (retryState.plan && retryState.plan.needsCheckRetry) {
             return result('用户已选择「修好后重跑检查」：先查清原因并修复，修复后再调用 check；run 不会在未修复时直接重跑终检。', {
@@ -2789,6 +2791,7 @@ export function apply(ctx) {
                 decision: gateDecision, paused: true, reason: 'directive', root,
               });
             }
+            if (appliedGate.note) runNotes.push(`约束决策 ${gateDecision.id}：${userNoteText(appliedGate.note)}`);
           }
           const stopBefore = args.stop_before === undefined
             ? []
@@ -2825,6 +2828,7 @@ export function apply(ctx) {
             const nativeApproval = await nativePlanApproval(exec, root, firstState.plan);
             if (nativeApproval && nativeApproval.approved) {
               /* 原生审批已通过，继续往下执行。 */
+              if (nativeApproval.note) runNotes.push(`计划批准：${userNoteText(nativeApproval.note)}`);
             } else if (nativeApproval && nativeApproval.rejected) {
               return result(`计划已被你在 DSH 审批卡退回，未执行（备注：${userNoteText(nativeApproval.note)}）。请按退回意见修改后重新 plan，再 run；不要停在这里。`, { paused: true, phase: loadState(root).phase, reason: 'rejected', plan: loadState(root).plan, root });
             } else if (nativeApproval && nativeApproval.error) {
@@ -2871,7 +2875,7 @@ export function apply(ctx) {
               if (nativeAnswer && nativeAnswer.__noAnswer) {
                 recordRunOutcome(root, 'ok', '');
                 const why = nativeAnswer.reason === 'skipped' ? '跳过' : '关闭/取消';
-                return result(`用户${why}了验收卡，未给出选择；计划 ${before.plan.id} 仍待验收。`, {
+                return result([`用户${why}了验收卡，未给出选择；计划 ${before.plan.id} 仍待验收。`, runNotesLine()].filter(Boolean).join('\n'), {
                   paused: true, phase: before.phase, reason: 'approval-wait', question: q, plan: loadState(root).plan, root,
                 });
               }
@@ -2885,7 +2889,7 @@ export function apply(ctx) {
                   const accepted = acceptPlan(root, note, { actor: 'human' });
                   recordNativeUserAction(root, 'accept', { planId: before.plan.id, note: acceptCustom });
                   recordRunOutcome(root, 'ok', '');
-                  return result(`✔ 计划 ${accepted.id} 已在 DSH 审批卡验收通过（备注：${userNoteText(acceptCustom)}）。`, { plan: accepted, root, question: questionForState(root) });
+                  return result([`✔ 计划 ${accepted.id} 已在 DSH 审批卡验收通过（备注：${userNoteText(acceptCustom)}）。`, runNotesLine()].filter(Boolean).join('\n'), { plan: accepted, root, question: questionForState(root) });
                 } catch (error) {
                   return result(`验收卡已通过，但写回失败：${(error && error.message) || error}`, { plan: loadState(root).plan, root, paused: true });
                 }
@@ -2896,13 +2900,13 @@ export function apply(ctx) {
                   rejectPlan(root, note, { actor: 'human' });
                   recordNativeUserAction(root, 'reject', { planId: before.plan.id, note: acceptCustom });
                   recordRunOutcome(root, 'ok', '');
-                  return result(`计划 ${before.plan.id} 已在 DSH 审批卡退回修改（备注：${userNoteText(acceptCustom)}）。`, { plan: loadState(root).plan, root, question: questionForState(root) });
+                  return result([`计划 ${before.plan.id} 已在 DSH 审批卡退回修改（备注：${userNoteText(acceptCustom)}）。`, runNotesLine()].filter(Boolean).join('\n'), { plan: loadState(root).plan, root, question: questionForState(root) });
                 } catch (error) {
                   return result(`退回卡已选择，但写回失败：${(error && error.message) || error}`, { plan: loadState(root).plan, root, paused: true });
                 }
               }
               recordRunOutcome(root, 'ok', '');
-              return result([questionText(q), `计划 ${before.plan.id} 已进入待验收`].filter(Boolean).join('\n'), {
+              return result([questionText(q), `计划 ${before.plan.id} 已进入待验收`, runNotesLine()].filter(Boolean).join('\n'), {
                 paused: false, phase: before.phase, reason: '', question: q, plan: before.plan, root,
               });
             }
@@ -2944,10 +2948,11 @@ export function apply(ctx) {
               if (appliedRun && appliedRun.done) {
                 if (nativeDecision.kind === 'checks' && pickedKeys.includes('retry')) {
                   const now = loadState(root);
-                  return result(`用户选择「修好后重跑检查」（备注：${userNoteText(appliedRun.note)}）：先查清原因并修复，修复后再调用 check；不要未修复就直接重跑，也不要只汇报后停手。`, {
+                  return result([`用户选择「修好后重跑检查」（备注：${userNoteText(appliedRun.note)}）：先查清原因并修复，修复后再调用 check；不要未修复就直接重跑，也不要只汇报后停手。`, runNotesLine()].filter(Boolean).join('\n'), {
                     paused: true, phase: now.phase, reason: 'check-retry', plan: now.plan, root,
                   });
                 }
+                if (appliedRun.note) runNotes.push(`决策 ${nativeDecision.id}：${userNoteText(appliedRun.note)}`);
                 continue;
               }
               if (answer) {
@@ -2957,7 +2962,7 @@ export function apply(ctx) {
                   : (answer.__noAnswer
                     ? `用户${answer.reason === 'skipped' ? '跳过' : '关闭/取消'}了卡片`
                     : '没有选择选项');
-                return result([`决策 ${nativeDecision.id} 仍未选择（${why}）；请重新用 ask 或 DSH 卡片让用户明确选择。`, questionText(questionForState(root))].filter(Boolean).join('\n'), {
+                return result([`决策 ${nativeDecision.id} 仍未选择（${why}）；请重新用 ask 或 DSH 卡片让用户明确选择。`, questionText(questionForState(root)), runNotesLine()].filter(Boolean).join('\n'), {
                   paused: true, phase: now.phase, reason: 'decision', plan: now.plan, root,
                 });
               }
@@ -2990,6 +2995,7 @@ export function apply(ctx) {
             : '';
           const timingText = checkTimingLine(checks);
           const runnerNote = (checks.length || (out.checksTotal || 0) > 0) ? commandRunnerNote() : '';
+          const runNotesText = runNotesLine();
           const waitNote = out.paused && waitedMs > 0 ? waitText(waitedMs) : '';
           /* 执行纪律：计划没走完就自己停是不允许的——回执里把"还剩几步"顶在最前面。 */
           let mustContinue = '';
@@ -3004,7 +3010,7 @@ export function apply(ctx) {
               nextCard = '**下一步：立即调用 accept 发起 DSH 原生验收审批卡**，不要只在聊天里汇报完成，也不要等用户再发消息。';
             }
           } catch { /* 读不到状态就不加这句，别影响主回执 */ }
-          return result([questionText(out.question), mustContinue, nextCard, waitNote, head, preflightText, supersededText, checkText, timingText, runnerNote, warningText(warnings), ...(out.progress || [])].filter(Boolean).join('\n'), {
+          return result([questionText(out.question), mustContinue, nextCard, waitNote, head, preflightText, supersededText, checkText, timingText, runnerNote, runNotesText, warningText(warnings), ...(out.progress || [])].filter(Boolean).join('\n'), {
             paused: !!out.paused, phase: out.phase, reason: out.reason || '',
             question: out.question,
             pending: out.pending, results: out.results, checks, decisions: out.decisions,

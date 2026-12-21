@@ -573,7 +573,9 @@ window.__ModuleLoader__.load({
       const { data } = props;
       /* 进度已交给 DSH 对话里的并行进度条；这里只留项目地图，不再堆放步骤/预算/审批。 */
       const map = data.map || null;
-      const hasMap = (data.explain && data.explain.mind && (data.explain.mind.nodes || []).length) || (map && map.nodes && map.nodes.length);
+      const hasMap = (data.explain && data.explain.mind && (data.explain.mind.nodes || []).length)
+        || (data.explain && data.explain.cards && (data.explain.cards.files || []).length)
+        || (map && map.nodes && map.nodes.length);
       return h('div', { style: { display: 'flex', flexDirection: 'column', minHeight: 0, height: '100%' } },
         hasMap
           ? h(MindMap, { data, onAction: props.onAction })
@@ -715,7 +717,7 @@ window.__ModuleLoader__.load({
 
     const NODE_TONE = { ok: COLOR.ok, brand: COLOR.brand, muted: COLOR.muted, err: COLOR.err, warn: COLOR.warn };
 
-    function MindMap(props) {
+    function RelationCanvas(props) {
       const { data } = props;
       const explain = (data && data.explain) || {};
       const mind = explain.mind || null;
@@ -835,6 +837,361 @@ window.__ModuleLoader__.load({
                     node.kindLabel ? h('div', { style: { color: COLOR.muted, marginTop: 2 } }, `${node.kindLabel}${node.status ? ` · ${node.status}` : ''}`) : null));
               })()
               : null)));
+    }
+
+    /* ---------- 项目地图：方案 C · 功能/目录卡片工作台 + 关系画布 ---------- */
+
+    const MAP_FILE_STATUS = {
+      done: { label: '已完成', color: COLOR.ok },
+      current: { label: '进行中', color: COLOR.brand },
+      reopened: { label: '复改中', color: COLOR.warn },
+      fail: { label: '检查未通过', color: COLOR.err },
+      skipped: { label: '已跳过', color: COLOR.idle },
+      superseded: { label: '已作废', color: COLOR.idle },
+      pending: { label: '待办', color: COLOR.muted },
+    };
+    const MAP_IMPACT = {
+      touched: { label: '本次改到', color: COLOR.brand },
+      neighbour: { label: '邻近功能', color: COLOR.warn },
+    };
+    const MAP_GLYPHS = {
+      search: 'M7 2.5a4.5 4.5 0 103.1 7.8L13.5 14',
+      folder: 'M2 4.5h4l1.2 1.5H14v6H2z',
+      file: 'M4 2h5l3 3v9H4zM9 2v3h3',
+      cap: 'M2.5 8l4.5-4 4.5 4-4.5 4z',
+      close: 'M4 4l8 8M12 4l-8 8',
+      link: 'M6 10l4-4M7 5l1-1a2.5 2.5 0 014 4l-1 1M9 11l-1 1a2.5 2.5 0 01-4-4l1-1',
+    };
+    const MAP_VIEW_OPTIONS = [
+      { id: 'function', label: '功能' },
+      { id: 'directory', label: '目录' },
+      { id: 'relation', label: '关系' },
+    ];
+
+    function MapGlyph(props) {
+      const name = props && props.name ? props.name : 'file';
+      const color = props && props.color ? props.color : COLOR.muted;
+      const size = props && props.size ? props.size : 14;
+      return h('svg', {
+        width: size, height: size, viewBox: '0 0 16 16', fill: 'none', stroke: color,
+        strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', style: { flexShrink: 0, display: 'block' },
+      }, h('path', { d: MAP_GLYPHS[name] || MAP_GLYPHS.file }));
+    }
+
+    function MindMap(props) {
+      const { data } = props;
+      const explain = (data && data.explain) || {};
+      const cards = explain.cards || {};
+      const groups = Array.isArray(explain.groups) ? explain.groups : [];
+      const rawFiles = Array.isArray(cards.files) ? cards.files : [];
+      const dirs = Array.isArray(cards.dirs) ? cards.dirs : [];
+      const dirByPath = new Map(dirs.map((dir) => [dir.path, dir]));
+      const drift = explain.drift || { total: 0, added: [], changed: [], removed: [] };
+      const driftPaths = new Set([...(drift.added || []), ...(drift.changed || []), ...(drift.removed || [])]);
+      const impact = explain.impact || null;
+      const impactFiles = new Set((impact && impact.changedFiles) || []);
+      const checkResults = (data && data.checks && data.checks.results) || [];
+      const failedFiles = new Set(checkResults.filter((result) => result && !result.passed && result.dependsOn).map((result) => result.dependsOn));
+
+      const storeKey = `pf-map:${String((data && data.root) || '')}`;
+      const saved = loadLocal(storeKey, {}) || {};
+      const [view, setView] = useState(MAP_VIEW_OPTIONS.some((item) => item.id === saved.view) ? saved.view : 'function');
+      const [query, setQuery] = useState('');
+      const [foldedGroups, setFoldedGroups] = useState(Array.isArray(saved.foldedGroups) ? saved.foldedGroups : []);
+      const [expandedCaps, setExpandedCaps] = useState(Array.isArray(saved.expandedCaps) ? saved.expandedCaps : []);
+      const [attention, setAttention] = useState('');
+      const [selected, setSelected] = useState(null);
+      useEffect(() => { saveLocal(storeKey, { view, foldedGroups, expandedCaps }); }, [storeKey, view, foldedGroups, expandedCaps]);
+
+      const capList = useMemo(() => groups.flatMap((group) => (group.items || []).map((cap) => ({
+        ...cap, group: cap.group || group.group || '未分组',
+      }))), [groups]);
+      const capByName = useMemo(() => new Map(capList.map((cap) => [cap.name, cap])), [capList]);
+      const capById = useMemo(() => new Map(capList.map((cap) => [cap.id, cap])), [capList]);
+      const allFiles = useMemo(() => rawFiles.map((file) => ({
+        ...file,
+        dir: file.dir || '',
+        capRefs: (file.caps || []).map((cap) => (typeof cap === 'string'
+          ? (capByName.get(cap) || { name: cap, id: '' })
+          : cap)),
+      })), [rawFiles, capByName]);
+      const fileByPath = useMemo(() => new Map(allFiles.map((file) => [file.path, file])), [allFiles]);
+
+      const needle = query.trim();
+      const lowerNeedle = needle.toLowerCase();
+      const hasFilter = !!needle || !!attention;
+      const matches = (parts) => !lowerNeedle || parts.some((part) => String(part || '').toLowerCase().includes(lowerNeedle));
+      const fileText = (file) => [file.path, file.name, file.summary, file.kindLabel, ...(file.capRefs || []).map((cap) => cap.name)];
+      const capText = (cap) => [cap.name, cap.plain, cap.group, ...(cap.terms || []).flatMap((term) => [term.term, term.means]), ...(cap.files || [])];
+      const passAttention = (file) => {
+        if (attention === 'unowned') return !(file.capRefs || []).length;
+        if (attention === 'drift') return driftPaths.has(file.path);
+        if (attention === 'impact') return impactFiles.has(file.path);
+        if (attention === 'unlabeled') return !String(file.summary || '').trim();
+        if (attention === 'failed') return failedFiles.has(file.path);
+        return true;
+      };
+      const visibleFiles = allFiles.filter((file) => matches(fileText(file)) && passAttention(file));
+      const capsForView = groups.map((group) => {
+        const items = (group.items || []).map((rawCap) => {
+          const cap = capById.get(rawCap.id) || rawCap;
+          const capHit = matches(capText(cap));
+          const pool = lowerNeedle && capHit ? allFiles.filter(passAttention) : visibleFiles;
+          const files = pool.filter((file) => (file.capRefs || []).some((ref) => ref.id === cap.id || ref.name === cap.name));
+          const keep = attention === 'unowned' ? false
+            : (!attention ? (capHit || !lowerNeedle) : files.length > 0);
+          return { cap, files, keep: !!keep && (files.length > 0 || !!lowerNeedle) };
+        }).filter((item) => item.keep);
+        const fileCount = new Set(items.flatMap((item) => item.files.map((file) => file.path))).size;
+        return { group: group.group || '未分组', items, fileCount };
+      }).filter((group) => group.items.length);
+      const unownedFiles = visibleFiles.filter((file) => !(file.capRefs || []).length);
+      const dirGroups = (() => {
+        const map = new Map();
+        for (const file of visibleFiles) {
+          const dir = file.dir || '';
+          if (!map.has(dir)) map.set(dir, []);
+          map.get(dir).push(file);
+        }
+        return [...map.entries()]
+          .sort((a, b) => (a[0] === '' ? 1 : b[0] === '' ? -1 : a[0].localeCompare(b[0])))
+          .map(([dir, files]) => ({ dir, files }));
+      })();
+      const attentionItems = [
+        { id: 'unowned', label: '未归属', count: allFiles.filter((file) => !(file.capRefs || []).length).length, color: COLOR.warn, hint: '没有归属功能的文件' },
+        { id: 'drift', label: '图谱漂移', count: drift.total || 0, color: COLOR.warn, hint: '上次扫描后新增/修改/删除的文件' },
+        { id: 'impact', label: '本次改动', count: impactFiles.size, color: COLOR.brand, hint: '本次计划触及的文件与邻近功能' },
+        { id: 'unlabeled', label: '缺说明', count: allFiles.filter((file) => !String(file.summary || '').trim()).length, color: COLOR.muted, hint: '还没写一句话说明的文件' },
+        { id: 'failed', label: '检查未过', count: failedFiles.size, color: COLOR.err, hint: '终检失败且能定位到文件的项' },
+      ].filter((item) => item.count > 0 || attention === item.id);
+
+      const chip = (label, color) => h('span', {
+        style: {
+          display: 'inline-flex', alignItems: 'center', gap: 3, border: `1px solid ${color || COLOR.line}`,
+          color: color || COLOR.muted, borderRadius: 999, padding: '0 7px', fontSize: 11, lineHeight: '18px',
+          whiteSpace: 'nowrap', background: 'transparent',
+        },
+      }, label);
+
+      const toggleGroup = (name) => {
+        if (hasFilter) return;
+        setFoldedGroups((prev) => (prev.includes(name) ? prev.filter((item) => item !== name) : [...prev, name]));
+      };
+      const selectFile = (path) => setSelected({ kind: 'file', path });
+      const selectCap = (cap) => {
+        setSelected({ kind: 'cap', id: cap.id });
+        if (!hasFilter) setExpandedCaps((prev) => (prev.includes(cap.id) ? prev.filter((item) => item !== cap.id) : [...prev, cap.id]));
+      };
+      const fileRow = (file, keyPrefix = '') => {
+        const meta = MAP_FILE_STATUS[file.status] || MAP_FILE_STATUS.pending;
+        const active = selected && selected.kind === 'file' && selected.path === file.path;
+        return h('button', {
+          key: `${keyPrefix}${file.path}`,
+          onClick: () => selectFile(file.path),
+          title: file.path,
+          style: {
+            width: '100%', border: 'none', borderRadius: 8, padding: '5px 7px', cursor: 'pointer', textAlign: 'left',
+            display: 'flex', alignItems: 'center', gap: 7, background: active ? 'color-mix(in srgb, var(--dsw-alias-brand-primary, #2f6bff) 10%, transparent)' : 'transparent',
+            color: COLOR.text, fontSize: 12.5, fontFamily: 'inherit',
+          },
+        },
+          h('span', { style: { width: 6, height: 6, borderRadius: '50%', background: meta.color, flexShrink: 0 } }),
+          h('span', { style: { fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', fontSize: 11.5, color: active ? COLOR.brand : COLOR.muted, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '48%' } }, shorten(file.path, 42)),
+          h('span', { style: { fontSize: 10.5, color: COLOR.muted, border: `1px solid ${COLOR.line}`, borderRadius: 4, padding: '0 4px', whiteSpace: 'nowrap' } }, file.kindLabel || '文件'),
+          h('span', { style: { flex: 1, minWidth: 0, color: COLOR.muted, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, shorten(file.summary || '暂无说明', 52)));
+      };
+      const capCard = (cap, files) => {
+        const open = hasFilter || expandedCaps.includes(cap.id);
+        const impactMeta = MAP_IMPACT[cap.impact];
+        const active = selected && selected.kind === 'cap' && selected.id === cap.id;
+        return h('div', {
+          key: cap.id,
+          style: {
+            border: `1px solid ${open || active ? COLOR.brand : COLOR.line}`, borderRadius: 12, background: COLOR.bg,
+            padding: '10px 12px', boxShadow: '0 1px 2px rgba(16,24,40,.03)',
+          },
+        },
+          h('button', {
+            onClick: () => selectCap(cap),
+            style: { width: '100%', border: 'none', background: 'transparent', padding: 0, display: 'flex', alignItems: 'flex-start', gap: 8, cursor: 'pointer', textAlign: 'left', color: COLOR.text, fontFamily: 'inherit' },
+          },
+            h('span', { style: { marginTop: 1 } }, h(MapGlyph, { name: 'cap', color: active ? COLOR.brand : COLOR.muted, size: 14 })),
+            h('span', { style: { flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 3 } },
+              h('span', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
+                h('span', { style: { fontSize: 13.5, fontWeight: 650, color: COLOR.text } }, cap.name),
+                impactMeta ? chip(impactMeta.label, impactMeta.color) : null,
+                cap.needsReview ? chip('待校对', COLOR.warn) : null),
+              cap.plain ? h('span', { style: { fontSize: 12, color: COLOR.muted, lineHeight: 1.55, overflow: 'hidden', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical' } }, cap.plain) : null),
+            h('span', { style: { fontSize: 11.5, color: COLOR.muted, whiteSpace: 'nowrap', marginTop: 2 } }, `${files.length} 个文件`),
+            h('span', { style: { fontSize: 12, color: COLOR.muted, marginTop: 1, width: 10, textAlign: 'center' } }, open ? '▾' : '▸')),
+          open ? h('div', { style: { marginTop: 8, paddingTop: 8, borderTop: `1px solid ${COLOR.line}`, display: 'flex', flexDirection: 'column', gap: 2 } },
+            files.length ? files.map((file) => fileRow(file, `cap:${cap.id}:`)) : h('div', { style: { fontSize: 12, color: COLOR.muted, padding: '3px 7px' } }, '还没有归属文件')) : null);
+      };
+      const groupCard = (name, meta, body, keyPrefix = '') => {
+        const foldKey = `${keyPrefix}${name}`;
+        const open = hasFilter || !foldedGroups.includes(foldKey);
+        return h('div', { key: foldKey, style: { border: `1px solid ${COLOR.line}`, borderRadius: 14, background: COLOR.bg2, overflow: 'hidden' } },
+          h('button', {
+            onClick: () => { if (!hasFilter) toggleGroup(foldKey); },
+            style: { width: '100%', border: 'none', background: 'transparent', padding: '9px 12px', display: 'flex', alignItems: 'center', gap: 8, cursor: hasFilter ? 'default' : 'pointer', textAlign: 'left', color: COLOR.text, fontFamily: 'inherit' },
+          },
+            h('span', { style: { fontSize: 12, color: COLOR.muted } }, open ? '▾' : '▸'),
+            h('span', { style: { fontSize: 13.5, fontWeight: 700 } }, name),
+            h('span', { style: { fontSize: 11.5, color: COLOR.muted } }, meta),
+            h('span', { style: { flex: 1 } })),
+          open ? h('div', { style: { padding: '0 10px 10px', display: 'flex', flexDirection: 'column', gap: 8 } }, body) : null);
+      };
+
+      const functionBody = () => {
+        if (!groups.length && !allFiles.length) return h('div', { style: { border: `1px dashed ${COLOR.line2}`, borderRadius: 14, padding: 18, color: COLOR.muted, fontSize: 13 } }, '还没有地图数据：先让 AI 用 pairforge(graph) 写一份项目图谱。');
+        const nodes = [];
+        for (const group of capsForView) {
+          nodes.push(groupCard(group.group, `${group.items.length} 个功能${group.fileCount ? ` · ${group.fileCount} 个文件` : ''}`, group.items.map((item) => capCard(item.cap, item.files))));
+        }
+        if (unownedFiles.length) {
+          nodes.push(groupCard('未归属文件', `${unownedFiles.length} 个文件`, unownedFiles.map((file) => fileRow(file, 'unowned:'))));
+        }
+        if (!nodes.length) {
+          return h('div', { style: { border: `1px dashed ${COLOR.line2}`, borderRadius: 14, padding: 18, color: COLOR.muted, fontSize: 13 } },
+            attention ? '当前关注区没有匹配项，清掉关注区筛选或换个关键词试试。' : `没有找到与“${shorten(query, 20)}”匹配的文件或功能。`);
+        }
+        return nodes;
+      };
+      const directoryBody = () => {
+        if (!dirGroups.length) {
+          return h('div', { style: { border: `1px dashed ${COLOR.line2}`, borderRadius: 14, padding: 18, color: COLOR.muted, fontSize: 13 } },
+            attention ? '当前关注区没有匹配的文件，清掉关注区筛选试试。' : '当前没有可显示的文件。');
+        }
+        return dirGroups.map(({ dir, files }) => {
+          const info = dirByPath.get(dir) || {};
+          const meta = `${files.length} 个文件${info.summary ? ` · ${shorten(info.summary, 34)}` : ''}`;
+          return groupCard(dir || '根目录', meta, files.map((file) => fileRow(file, `dir:${dir}:`)), 'dir:');
+        });
+      };
+      const detailPanel = () => {
+        const file = selected && selected.kind === 'file' ? fileByPath.get(selected.path) : null;
+        const cap = selected && selected.kind === 'cap' ? capById.get(selected.id) : null;
+        if (!file && !cap) return null;
+        const panelStyle = {
+          width: 320, minWidth: 280, flexShrink: 0, position: 'sticky', top: 0, border: `1px solid ${COLOR.line}`,
+          borderRadius: 14, background: COLOR.bg, padding: 13, display: 'flex', flexDirection: 'column', gap: 10,
+          boxShadow: '0 2px 10px rgba(16,24,40,.04)',
+        };
+        const closeBtn = h('button', {
+          onClick: () => setSelected(null), title: '关闭详情',
+          style: { border: 'none', background: 'transparent', color: COLOR.muted, cursor: 'pointer', padding: 0, fontSize: 16, lineHeight: 1 },
+        }, '×');
+        if (file) {
+          const meta = MAP_FILE_STATUS[file.status] || MAP_FILE_STATUS.pending;
+          const caps = file.capRefs || [];
+          const linkList = (title, list) => (list && list.length ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 3 } },
+            h('div', { style: { fontSize: 11.5, color: COLOR.muted, fontWeight: 600 } }, title),
+            ...list.map((path) => h('button', {
+              key: path,
+              onClick: () => { if (fileByPath.has(path)) selectFile(path); },
+              title: fileByPath.has(path) ? `查看 ${path}` : path,
+              style: {
+                border: 'none', background: 'transparent', padding: 0, textAlign: 'left', cursor: fileByPath.has(path) ? 'pointer' : 'default',
+                color: fileByPath.has(path) ? COLOR.brand : COLOR.muted, fontSize: 11.5, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+                overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+              },
+            }, shorten(path, 44)))) : null);
+          return h('div', { style: panelStyle },
+            h('div', { style: { display: 'flex', alignItems: 'flex-start', gap: 8 } },
+              h('div', { style: { flex: 1, minWidth: 0 } },
+                h('div', { style: { fontSize: 11.5, color: COLOR.muted, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', overflowWrap: 'anywhere' } }, file.path),
+                h('div', { style: { marginTop: 4, display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' } },
+                  h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, color: meta.color } },
+                    h('span', { style: { width: 6, height: 6, borderRadius: '50%', background: meta.color } }), meta.label),
+                  chip(file.kindLabel || '文件', COLOR.muted),
+                  driftPaths.has(file.path) ? chip('图谱变动', COLOR.warn) : null,
+                  impactFiles.has(file.path) ? chip('本次改动', COLOR.brand) : null)),
+              closeBtn),
+            h('div', { style: { fontSize: 12.5, color: COLOR.text, lineHeight: 1.65 } }, file.summary || '暂无一句话说明'),
+            caps.length ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
+              h('div', { style: { fontSize: 11.5, color: COLOR.muted, fontWeight: 600 } }, '归属功能'),
+              h('div', { style: { display: 'flex', gap: 5, flexWrap: 'wrap' } }, ...caps.map((item) => h('button', {
+                key: item.id || item.name,
+                onClick: () => { if (item.id && capById.has(item.id)) { setView('function'); setSelected({ kind: 'cap', id: item.id }); } },
+                disabled: !(item.id && capById.has(item.id)),
+                style: { border: `1px solid ${COLOR.line}`, background: COLOR.bg2, color: item.id ? COLOR.text : COLOR.muted, borderRadius: 999, padding: '2px 8px', fontSize: 11.5, cursor: item.id ? 'pointer' : 'default', fontFamily: 'inherit' },
+              }, item.name)))) : null,
+            linkList('依赖（本文件 import）', file.importsOut),
+            linkList('被依赖（谁 import 本文件）', file.importsIn));
+        }
+        const terms = cap.terms || [];
+        const files = allFiles.filter((file) => (file.capRefs || []).some((ref) => ref.id === cap.id || ref.name === cap.name));
+        const impactMeta = MAP_IMPACT[cap.impact];
+        return h('div', { style: panelStyle },
+          h('div', { style: { display: 'flex', alignItems: 'flex-start', gap: 8 } },
+            h('div', { style: { flex: 1, minWidth: 0 } },
+              h('div', { style: { fontSize: 15, fontWeight: 700, color: COLOR.text } }, cap.name),
+              h('div', { style: { marginTop: 4, display: 'flex', gap: 6, flexWrap: 'wrap' } },
+                chip(cap.group || '未分组', COLOR.muted),
+                impactMeta ? chip(impactMeta.label, impactMeta.color) : null,
+                cap.needsReview ? chip('待校对', COLOR.warn) : null)),
+            closeBtn),
+          h('div', { style: { fontSize: 12.5, color: COLOR.text, lineHeight: 1.65 } }, cap.plain || '还没有白话说明'),
+          terms.length ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
+            h('div', { style: { fontSize: 11.5, color: COLOR.muted, fontWeight: 600 } }, '术语'),
+            ...terms.map((term, index) => h('div', { key: `${term.term || index}`, style: { fontSize: 12, color: COLOR.text, lineHeight: 1.55 } },
+              h('span', { style: { fontWeight: 600 } }, term.term || ''), term.means ? h('span', { style: { color: COLOR.muted } }, ` — ${term.means}`) : null))) : null,
+          h('div', { style: { display: 'flex', flexDirection: 'column', gap: 3 } },
+            h('div', { style: { fontSize: 11.5, color: COLOR.muted, fontWeight: 600 } }, `归属文件（${files.length}）`),
+            ...files.slice(0, 12).map((file) => h('button', {
+              key: file.path, onClick: () => selectFile(file.path), title: file.path,
+              style: { border: 'none', background: 'transparent', padding: 0, textAlign: 'left', cursor: 'pointer', color: COLOR.brand, fontSize: 11.5, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+            }, shorten(file.path, 44))),
+            files.length > 12 ? h('div', { style: { fontSize: 11, color: COLOR.muted } }, `…还有 ${files.length - 12} 个`) : null));
+      };
+
+      const rootStyle = { display: 'flex', flexDirection: 'column', gap: 10, height: '100%', minHeight: 0 };
+      const header = h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8, flexShrink: 0 } },
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+          h('span', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
+            h(MapGlyph, { name: 'cap', color: COLOR.brand, size: 16 }),
+            h('span', { style: { fontSize: 15.5, fontWeight: 700, color: COLOR.text } }, '项目地图')),
+          h('span', { style: { fontSize: 12, color: COLOR.muted } },
+            `${allFiles.length} 个文件 · ${capList.length} 个功能 · ${dirs.length} 个目录`),
+          explain.due ? chip('图谱待更新', COLOR.warn) : null,
+          h('span', { style: { flex: 1 } }),
+          h('div', { style: { display: 'inline-flex', padding: 2, gap: 2, border: `1px solid ${COLOR.line}`, borderRadius: 999, background: COLOR.bg2 } },
+            ...MAP_VIEW_OPTIONS.map((option) => h('button', {
+              key: option.id, onClick: () => setView(option.id), title: option.id === 'relation' ? '查看完整关系画布' : `按${option.label}查看`,
+              style: {
+                border: 'none', borderRadius: 999, padding: '3px 10px', cursor: 'pointer', fontSize: 12, fontFamily: 'inherit',
+                background: view === option.id ? COLOR.bg : 'transparent', color: view === option.id ? COLOR.brand : COLOR.muted,
+                fontWeight: view === option.id ? 650 : 500, boxShadow: view === option.id ? `0 1px 4px color-mix(in srgb, ${COLOR.brand} 18%, transparent)` : 'none',
+              },
+            }, option.label)))),
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flex: '1 1 240px', maxWidth: 420, border: `1px solid ${COLOR.line2}`, borderRadius: 10, background: COLOR.bg, padding: '5px 9px' } },
+            h(MapGlyph, { name: 'search', color: COLOR.muted, size: 14 }),
+            h('input', {
+              value: query, onChange: (event) => setQuery(event.target.value), placeholder: '搜索文件、路径、功能或说明…',
+              style: { border: 'none', outline: 'none', background: 'transparent', color: COLOR.text, fontSize: 13, flex: 1, minWidth: 0, fontFamily: 'inherit' },
+            }),
+            query ? h('button', { onClick: () => setQuery(''), title: '清空搜索', style: { border: 'none', background: 'transparent', color: COLOR.muted, cursor: 'pointer', fontSize: 14, lineHeight: 1, padding: 0 } }, '×') : null),
+          attentionItems.length ? h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' } },
+            ...attentionItems.map((item) => h('button', {
+              key: item.id, onClick: () => setAttention(attention === item.id ? '' : item.id), title: item.hint,
+              style: {
+                display: 'inline-flex', alignItems: 'center', gap: 4, border: `1px solid ${attention === item.id ? item.color : COLOR.line}`,
+                background: attention === item.id ? `color-mix(in srgb, ${item.color} 12%, transparent)` : 'transparent',
+                color: attention === item.id ? item.color : COLOR.muted, borderRadius: 999, padding: '3px 8px', fontSize: 11.5,
+                cursor: 'pointer', whiteSpace: 'nowrap', fontFamily: 'inherit',
+              },
+            }, `${item.label} ${item.count}`))) : h('span', { style: { fontSize: 12, color: COLOR.muted } }, '状态良好')));
+
+      const relation = h('div', { style: { flex: 1, minHeight: 0, height: '100%', width: '100%' } },
+        h(RelationCanvas, { data, onAction: props.onAction }));
+      const cardList = h('div', { style: { flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 10 } },
+        view === 'function' ? functionBody() : directoryBody());
+      return h('div', { style: rootStyle },
+        header,
+        h('div', { style: { flex: 1, minHeight: 0, display: 'flex', gap: 12, alignItems: 'flex-start', overflowY: view === 'relation' ? 'hidden' : 'auto', paddingRight: 2 } },
+          view === 'relation' ? relation : cardList,
+          view === 'relation' ? null : detailPanel()));
     }
 
     /* ---------- 项目视图：功能大纲树（层级）/ 三列 / 文件树。点文件才看依赖，不摆说明文字 ---------- */
@@ -1379,7 +1736,7 @@ window.__ModuleLoader__.load({
       inject: ['slots'],
       /* 自测钩子：只给 test/pf-test.mjs 做"按钮真的接到哪个动作"的渲染级验证。
        * 不注册、不渲染、不改变任何行为；宿主只读 inject/apply。 */
-      __components: { PlansBody, DecisionsBody, ApprovalBody },
+      __components: { PlansBody, DecisionsBody, ApprovalBody, MindMap },
       apply(ctx) {
         /* 进度页"正在改的文件"用呼吸动画提示（内联样式，不引外部 CSS）。 */
         try {
